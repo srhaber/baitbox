@@ -1,6 +1,10 @@
 /* Bait Box: a Dropbox music player. Static app, Dropbox OAuth (PKCE), no server, no secrets. */
 'use strict';
 
+// Bump with every change to the app (YYYY.MM.DD-n). Shown in Settings → About and at the top of Diagnostics, so a
+// pasted report says which code produced it.
+const APP_VERSION = '2026.12.11-1';
+
 // ---------------------------------------------------------------- config
 // The Dropbox "App key" is public by design with PKCE (there is no secret). Set it in config.js
 // or in Settings on first launch.
@@ -488,9 +492,10 @@ async function runJoinCheck(prep) {
   setStatus('Checking gapless join…');
   try { Gapless.check = await checkGaplessJoin(prep); }
   catch (err) { console.warn(err); Gapless.check = { delay: null, error: `${err.name}: ${err.message}`, at: Date.now() }; }
-  Gapless.check.engineError = Gapless.lastError || null;
+  Gapless.check.engineError = Gapless.lastError || null; Gapless.check.version = APP_VERSION;
   await DB.set('gaplessCheck', Gapless.check); Gapless.applyCheck();
-  setStatus(''); render();
+  render(); setStatus('Check done'); setTimeout(() => setStatus(''), 3000);
+  const d = $('#diag'); if (d) d.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 async function checkGaplessJoin(prep) {
   if (prep.error) throw new Error(prep.error);
@@ -928,19 +933,36 @@ async function renderSettings() {
     <div class="section" style="padding-left:0">Gapless playback (beta)</div>
     ${Gapless.supported() ? `<p class="note">Plays consecutive MP3s with no gap between them, for live recordings split at segues. Other formats play as before. AirPlay is off while it's in use. Applies from the next track you start.</p>
     <div class="actions" style="padding-left:0"><button class="btn ${Gapless.on ? 'primary' : ''}" data-act="toggle-gapless">${Gapless.on ? 'On' : 'Off'}</button>${Gapless.on ? '<button class="btn" data-act="check-gapless">Check join</button>' : ''}</div>
-    ${Gapless.on && Gapless.check ? `<pre class="support">${esc(gaplessCheckText(Gapless.check))}</pre>` : ''}`
+    ${Gapless.on && Gapless.check ? `<p class="note">Last join check: ${esc(gaplessCheckText(Gapless.check).split('\n')[0])}${Gapless.check.version !== APP_VERSION ? ' That was on an older version; tap Check join again.' : ''} Details in Diagnostics.</p>` : ''}`
       : '<p class="note">Not available in this browser.</p>'}
-    <div class="section" style="padding-left:0">Playback support</div>
-    <p class="note">What this browser can do, to plan gapless playback. Open on each device and use Copy to share.</p>
-    <pre id="support">${esc(playbackSupport())}</pre>
-    <div class="actions" style="padding-left:0"><button class="btn" data-act="copy-support">Copy</button></div>
+    <div class="section" style="padding-left:0">Diagnostics</div>
+    <p class="note">App version, gapless state and join check, and what this browser can play. Copy it to share.</p>
+    <pre id="diag">${esc(diagnostics())}</pre>
+    <div class="actions" style="padding-left:0"><button class="btn primary" data-act="copy-diag">Copy diagnostics</button></div>
     <div class="section" style="padding-left:0">About</div>
-    <p class="note">Playlists sync to <code>${esc(CFG.stateFile)}</code> in your Dropbox. Songs are streamed from Dropbox; the next song is downloaded ahead of time for a quick switch.</p>
+    <p class="note">Bait Box ${esc(APP_VERSION)}. Playlists sync to <code>${esc(CFG.stateFile)}</code> in your Dropbox. Songs are streamed from Dropbox; the next song is downloaded ahead of time for a quick switch.</p>
   </div>`;
 }
 
-// Report for planning gapless playback: which formats <audio> and Media Source Extensions accept here,
-// and which file types the library actually holds.
+// Everything worth pasting back when testing on a device: version, gapless state and last join check, support report.
+function diagnostics() {
+  const standalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+  const when = (t) => new Date(t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const c = Gapless.check;
+  const lines = [`Bait Box ${APP_VERSION}, report ${when(Date.now())}, ${standalone ? 'home-screen app' : 'browser tab'}`, '',
+    `Gapless: ${!Gapless.supported() ? 'not available' : Gapless.on ? `on, method ${Gapless.method}, decoder delay ${Gapless.decoderDelay}` : 'off'}`];
+  if (c) {
+    const [head, ...rest] = gaplessCheckText(c).split('\n');
+    lines.push(`Join check, ${when(c.at)}: ${head}`,
+      c.version === APP_VERSION ? '  (ran on this version)' : `  (ran on ${c.version || 'an earlier version'}, not this one: run Check join again)`,
+      ...rest.map((l) => '  ' + l));
+  } else lines.push('Join check: not run yet');
+  if (Gapless.lastError) lines.push(`Player's last gapless error: ${Gapless.lastError}`);
+  lines.push('', playbackSupport());
+  return lines.join('\n');
+}
+
+// Which formats <audio> and Media Source Extensions accept here, and which file types the library holds.
 function playbackSupport() {
   const MS = window.ManagedMediaSource || window.MediaSource;
   const msName = window.ManagedMediaSource ? 'ManagedMediaSource' : window.MediaSource ? 'MediaSource' : 'none';
@@ -964,13 +986,14 @@ function playbackSupport() {
 }
 
 function gaplessCheckText(c) {
-  const out = [c.error ? `Join check failed: ${c.error}`
-    : c.method && c.clean !== false ? `Join check passed: seamless using ${c.method}, decoder delay ${c.delay}.`
-    : c.method ? `Join check: nothing was seamless; using ${c.method} (gap about ${c.gapMs} ms, no click).`
-    : 'Join check: no method played cleanly; gapless uses the default.'];
+  // First line is the headline, shown on its own in the Gapless section.
+  const out = [c.error ? `failed (${c.error}).`
+    : c.method && c.clean !== false ? `seamless using ${c.method}, decoder delay ${c.delay}.`
+    : c.method ? `nothing seamless; using ${c.method} (gap about ${c.gapMs} ms, no click).`
+    : 'no method played cleanly; using the default.'];
   if (c.results) out.push('Measured at the join (about 600 ms into each recording):', ...c.results.map((r) => `  ${(r.method + (r.method === 'none' ? '' : ' ' + r.delay)).padEnd(12)} ${r.note ? r.note : `silence ${r.silenceMs} ms @${r.silenceAt}, click ${r.clickRatio}× @${r.clickAt}`}`));
-  if (c.probes) out.push('Buffered after each file, per append method:', ...c.probes.map((p) => `  ${p.name.padEnd(21)} ${p.error || `[${p.mode}] ${p.steps.join(' | ')}`}`));
-  if (c.engineError) out.push(`Player's last gapless error: ${c.engineError}`);
+  if (c.probes && c.probes.length) out.push('Buffered after each file, per append method:', ...c.probes.map((p) => `  ${p.name.padEnd(21)} ${p.error || `[${p.mode}] ${p.steps.join(' | ')}`}`));
+  if (c.engineError) out.push(`Player's gapless error at check time: ${c.engineError}`);
   return out.join('\n');
 }
 
@@ -1082,10 +1105,10 @@ document.addEventListener('click', async (e) => {
       await DB.set('gapless', Gapless.on); render(); return prep && runJoinCheck(prep);
     }
     case 'check-gapless': return runJoinCheck(prepareJoinCheck());
-    case 'copy-support': {
-      const txt = $('#support').textContent;
+    case 'copy-diag': {
+      const txt = $('#diag').textContent;
       try { await navigator.clipboard.writeText(txt); setStatus('Copied'); }
-      catch (err) { getSelection().selectAllChildren($('#support')); setStatus('Selected; copy it'); }
+      catch (err) { getSelection().selectAllChildren($('#diag')); setStatus('Selected; copy it'); }
       setTimeout(() => setStatus(''), 2500); return;
     }
     case 'save-key': { const k = $('#appkey').value.trim(); if (!k) return; await DB.set('appKey', k); return Auth.start(); }

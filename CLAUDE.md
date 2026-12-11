@@ -5,6 +5,9 @@ Personal music player for audio files anywhere in Dropbox. Static PWA on GitHub 
 
 **Pushing to `main` deploys the site.** There is no staging, so treat every push to `main` as a release.
 
+**Bump `APP_VERSION`** (top of `app.js`, `YYYY.MM.DD-n`) in every commit that changes the app. It heads the
+Settings → Diagnostics report, which is how results from the phone come back, so a stale version means a stale page.
+
 ## Shape
 
 No build step, no dependencies, no server, no secrets. Everything is plain files at the repo root:
@@ -54,6 +57,12 @@ No test suite. Serve the folder statically (e.g. `python3 -m http.server`) and o
 sign-in only works if that URI has been added there. Check UI changes in a narrow, phone-sized viewport.
 For playback without signing in, put fake tracks in `DB`/`Lib` and override `Player.link` to point at local files served
 with HTTP Range support (Python's `http.server` has none, so seeking and `Gapless` fetches fail against it).
+
+## Testing on the phone
+
+Device-only behavior (iOS Safari, lock screen) is checked by the user. Ask them to reload, then tap
+**Copy diagnostics** in Settings and paste it: version, gapless method and join-check results, MSE/codec support and
+library formats. Check the version line first.
 
 ## Planned work
 
