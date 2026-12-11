@@ -54,10 +54,21 @@ textarea { font: 13px/1.4 ui-monospace, Menlo, monospace; color: var(--text); ba
 .player { padding: 20px 18px 8px; text-align: center; }
 .player .t { font-size: 20px; font-weight: 600; }
 .player .s { color: var(--dim); font-size: 14px; margin-top: 4px; }
-.player input[type=range] { padding: 0; border: 0; background: none; margin-top: 18px; accent-color: var(--accent); }
+/* Seek slider: tall hit area for thumbs, visible fill (--fill is set from app.js). */
+.player input[type=range] { -webkit-appearance: none; appearance: none; padding: 0; border: 0; background: none;
+  margin-top: 14px; height: 40px; touch-action: none; }
+.player input[type=range]::-webkit-slider-runnable-track { height: 6px; border-radius: 3px;
+  background: linear-gradient(var(--accent), var(--accent)) 0 / var(--fill, 0%) 100% no-repeat, var(--line); }
+.player input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 24px; height: 24px; margin-top: -9px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+.player input[type=range]::-moz-range-track { height: 6px; border-radius: 3px; background: var(--line); }
+.player input[type=range]::-moz-range-progress { height: 6px; border-radius: 3px; background: var(--accent); }
+.player input[type=range]::-moz-range-thumb { width: 24px; height: 24px; border: 0; border-radius: 50%; background: #fff; }
 .times { display: flex; justify-content: space-between; font-size: 12px; color: var(--dim); }
-.controls { display: flex; justify-content: center; align-items: center; gap: 26px; margin: 12px 0; }
-.controls .icon { font-size: 30px; }
+.controls { display: flex; justify-content: center; align-items: center; gap: 18px; margin: 12px 0; }
+.controls .icon { font-size: 30px; min-width: 48px; min-height: 48px; }
+.controls .skip { font-size: 16px; font-weight: 600; color: var(--dim); }
+.controls.sub { justify-content: space-between; margin: 4px 0 0; }
 .controls .big { font-size: 44px; }
 .controls .toggle { font-size: 14px; color: var(--dim); }
 .controls .toggle.on { color: var(--accent); }

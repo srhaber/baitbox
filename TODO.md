@@ -14,18 +14,15 @@ next track is only started from the `<audio>` `ended` event (`Player.next`).
 - Mixed formats (e.g. MP3 then FLAC) and encoder padding (MP3/AAC priming samples) affect whether the join is truly seamless.
 
 ### Transport controls
-Today: play/pause, previous/next and a seek slider exist, but the slider is only in the full-player sheet.
-- [ ] Rewind / fast-forward buttons (e.g. −15s / +30s) in the full player.
+Full player has −15 / prev / play-pause / next / +30 and a large seek slider that seeks on release. Remaining:
 - [ ] Decide whether the lock screen shows ±seek or previous/next. `setActionHandler('seekbackward'|'seekforward', null)`
       currently forces previous/next; iOS shows one pair or the other, not both.
-- [ ] Scrubbing: larger touch target on the slider; show the time under the thumb while dragging.
 - [ ] Optional: scrub or tap-to-seek on the mini player's progress bar.
+- [ ] Optional: keyboard shortcuts on the Mac (space, arrows).
 
 ### Resume where I left off
-Mostly implemented: `Player.saveState` stores the queue, position in it and current time (every 5s while playing and
-on pause), and `Player.restore` brings it back on launch; pressing play resumes at the saved time. Gaps:
-- [ ] Also save on `pagehide` / `visibilitychange` (hidden), so a swipe-away right after a seek isn't lost.
-- [ ] After launch, the slider and times show 0:00 until playback starts; show the saved position and duration instead.
+Queue, track and position are saved every 5s, on pause, on seek and when the app goes to the background, and
+restored on launch with the saved position and duration shown before playing. Remaining:
 - [ ] Verify on iPhone (home-screen app, killed from the app switcher, reopened later), including after the
       temporary link has expired.
 
@@ -55,3 +52,6 @@ Nothing is cached between plays today: every play fetches from Dropbox again, an
 - [ ] Playlists merge last-write-wins per playlist, so simultaneous edits on two devices drop one side.
 
 ## Done
+
+- −15 / +30 buttons, larger seek slider, save position when the app is backgrounded, show the restored position
+  before playing; fixed saving time 0 for a restored-but-not-yet-played track.

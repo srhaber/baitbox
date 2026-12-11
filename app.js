@@ -279,6 +279,16 @@ const Player = {
   linkCache: new Map(), // id -> {url, t}
   get cur() { return this.order.length ? Lib.tracks.get(this.queue[this.order[this.pos]]) || null : null; },
   idAt(i) { return i >= 0 && i < this.order.length ? this.queue[this.order[i]] : null; },
+  // Position and length of the current track, also after a restart when the track isn't loaded into <audio> yet.
+  get time() { return audio.src && !this._failed ? audio.currentTime || 0 : this._resumeAt || 0; },
+  get duration() { return isFinite(audio.duration) && audio.duration ? audio.duration : this._resumeDur || 0; },
+  seek(t) {
+    if (!this.cur) return;
+    const d = this.duration; t = Math.max(0, d ? Math.min(t, d - 0.5) : t);
+    if (audio.src && !this._failed) audio.currentTime = t; else this._resumeAt = t;
+    UI.progress(); this.saveState();
+  },
+  skipBy(s) { this.seek(this.time + s); },
 
   async link(id) {
     const c = this.linkCache.get(id);
@@ -310,7 +320,7 @@ const Player = {
     catch (e) { console.error(e); setStatus('Could not open ' + t.n); return this.skipBroken(); }
     if (this._objUrl && this._objUrl !== src) URL.revokeObjectURL(this._objUrl);
     this._objUrl = src.startsWith('blob:') ? src : null;
-    this._startAt = startAt; this._failed = false;
+    this._startAt = startAt; this._failed = false; this._resumeAt = 0; this._resumeDur = 0;
     audio.src = src;
     if (startAt) { const seek = () => { audio.currentTime = startAt; audio.removeEventListener('loadedmetadata', seek); }; audio.addEventListener('loadedmetadata', seek); }
     this.setMeta(t);
@@ -324,7 +334,7 @@ const Player = {
     if (auto) { this.saveState(); UI.updatePlayer(); }
   },
   prev() {
-    if (audio.currentTime > 4 || this.pos === 0) { audio.currentTime = 0; return; }
+    if (this.time > 4 || this.pos === 0) return this.seek(0);
     this.pos--; return this.load(0, true);
   },
   jump(i) { this.pos = i; return this.load(0, true); },
@@ -357,7 +367,7 @@ const Player = {
     await DB.set('history', h);
   },
   saveState() {
-    DB.set('player', { queue: this.queue, order: this.order, pos: this.pos, shuffle: this.shuffle, label: this.label, time: audio.currentTime || 0 });
+    DB.set('player', { queue: this.queue, order: this.order, pos: this.pos, shuffle: this.shuffle, label: this.label, time: this.time, dur: this.duration });
   },
   async restore() {
     const s = await DB.get('player'); if (!s || !s.queue || !s.queue.length) return;
@@ -365,7 +375,7 @@ const Player = {
     const keep = s.queue.map((id) => Lib.tracks.has(id));
     if (keep.every(Boolean)) { Object.assign(this, { queue: s.queue, order: s.order, pos: s.pos, shuffle: s.shuffle, label: s.label }); }
     else { const curId = s.queue[s.order[s.pos]]; this.setQueue(s.queue, curId, { shuffle: false, label: s.label }); }
-    if (this.cur) { this._resumeAt = s.time; this.setMeta(this.cur); UI.updatePlayer(); }
+    if (this.cur) { this._resumeAt = s.time || 0; this._resumeDur = s.dur || 0; this.setMeta(this.cur); UI.updatePlayer(); UI.progress(); }
   },
   async toggle() {
     if (!this.cur) return;
@@ -400,7 +410,7 @@ if ('mediaSession' in navigator) {
   const h = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) { /* unsupported */ } };
   h('play', () => Player.toggle()); h('pause', () => audio.pause());
   h('nexttrack', () => Player.next()); h('previoustrack', () => Player.prev());
-  h('seekto', (d) => { audio.currentTime = d.seekTime; });
+  h('seekto', (d) => Player.seek(d.seekTime));
   h('seekbackward', null); h('seekforward', null); // show next/prev on the lock screen instead of ±10s
 }
 
@@ -414,11 +424,11 @@ const UI = {
   refresh() { render(); this.updatePlayer(); },
   markPlaying() { const id = Player.cur && Player.cur.id; view.querySelectorAll('.row[data-id]').forEach((r) => r.classList.toggle('playing', r.dataset.id === id)); },
   progress() {
-    const p = audio.duration ? audio.currentTime / audio.duration : 0;
-    $('#mini-progress div').style.width = (p * 100).toFixed(2) + '%';
-    const r = document.querySelector('#seek'); if (r && !r._drag) { r.max = audio.duration || 0; r.value = audio.currentTime; }
-    const a = document.querySelector('#t-cur'); if (a) a.textContent = fmtTime(audio.currentTime);
-    const b = document.querySelector('#t-dur'); if (b) b.textContent = fmtTime(audio.duration);
+    const t = Player.time, d = Player.duration;
+    $('#mini-progress div').style.width = (d ? (t / d) * 100 : 0).toFixed(2) + '%';
+    const r = document.querySelector('#seek'); if (r && !r._drag) { r.max = d; r.value = t; seekFill(r); }
+    const a = document.querySelector('#t-cur'); if (a && !(r && r._drag)) a.textContent = fmtTime(t);
+    const b = document.querySelector('#t-dur'); if (b) b.textContent = d ? fmtTime(d) : '–:––';
   },
   updatePlayer() {
     const t = Player.cur; $('#mini').hidden = !t; if (!t) return;
@@ -552,17 +562,20 @@ function renderPlayerSheet() {
   for (let i = Player.pos + 1; i < Math.min(Player.order.length, Player.pos + 51); i++) { const x = Lib.tracks.get(Player.idAt(i)); if (x) upcoming.push([i, x]); }
   const html = `<div class="sheet-title"><span>${esc(Player.label || 'Now playing')}</span><button class="btn" data-close>Done</button></div>
     <div class="player"><div class="t">${esc(prettyName(t.n))}</div><div class="s">${esc(t.d.split('/').slice(1, -1).join(' / '))}</div>
-    <input id="seek" type="range" min="0" step="1" value="${audio.currentTime || 0}" max="${audio.duration || 0}">
-    <div class="times"><span id="t-cur">${fmtTime(audio.currentTime)}</span><span id="t-dur">${fmtTime(audio.duration)}</span></div>
-    <div class="controls"><button class="toggle ${Player.shuffle ? 'on' : ''}" data-act="toggle-shuffle">Shuffle</button><button class="icon" data-act="prev">⏮</button>
-      <button class="icon big" data-act="toggle">${audio.paused ? '▶' : '⏸'}</button><button class="icon" data-act="next">⏭</button><button class="toggle" data-act="track-menu" data-id="${esc(t.id)}">⋯</button></div>
-    <div class="note">${Player.pos + 1} of ${Player.order.length}</div></div>
+    <input id="seek" type="range" min="0" step="1" value="0" max="0" aria-label="Position">
+    <div class="times"><span id="t-cur"></span><span id="t-dur"></span></div>
+    <div class="controls"><button class="icon skip" data-act="back15" aria-label="Back 15 seconds">−15</button><button class="icon" data-act="prev" aria-label="Previous">⏮</button>
+      <button class="icon big" data-act="toggle" aria-label="${audio.paused ? 'Play' : 'Pause'}">${audio.paused ? '▶' : '⏸'}</button><button class="icon" data-act="next" aria-label="Next">⏭</button><button class="icon skip" data-act="fwd30" aria-label="Forward 30 seconds">+30</button></div>
+    <div class="controls sub"><button class="toggle ${Player.shuffle ? 'on' : ''}" data-act="toggle-shuffle">Shuffle</button><span class="note">${Player.pos + 1} of ${Player.order.length}</span><button class="toggle" data-act="track-menu" data-id="${esc(t.id)}" aria-label="More">⋯</button></div></div>
     <div class="section">Up next</div>` + upcoming.map(([i, x]) => trackRow(x).replace('class="row"', `class="row" data-q="${i}"`)).join('');
   const body = $('#sheet-body'); const st = body.scrollTop; body.innerHTML = html; body.scrollTop = st;
   const seek = $('#seek');
-  seek.addEventListener('input', () => { seek._drag = true; $('#t-cur').textContent = fmtTime(+seek.value); });
-  seek.addEventListener('change', () => { audio.currentTime = +seek.value; seek._drag = false; });
+  // While dragging, show the target time and leave playback alone; seek once on release.
+  seek.addEventListener('input', () => { seek._drag = true; seekFill(seek); $('#t-cur').textContent = fmtTime(+seek.value); });
+  seek.addEventListener('change', () => { seek._drag = false; Player.seek(+seek.value); });
+  UI.progress();
 }
+function seekFill(r) { r.style.setProperty('--fill', (r.max > 0 ? (r.value / r.max) * 100 : 0) + '%'); }
 
 function trackMenu(id) {
   const t = Lib.tracks.get(id); if (!t) return;
@@ -634,6 +647,8 @@ document.addEventListener('click', async (e) => {
     case 'toggle': return Player.toggle();
     case 'next': return Player.next();
     case 'prev': return Player.prev();
+    case 'back15': return Player.skipBy(-15);
+    case 'fwd30': return Player.skipBy(30);
     case 'toggle-shuffle': return Player.toggleShuffle();
     case 'sync': await Lib.sync(); await Lists.pull(); return render();
     case 'rescan': if (confirm('Rescan all of Dropbox? This takes a few minutes.')) { await DB.del('cursor'); Lib.sync({ full: true }).then(render); render(); } return;
@@ -666,7 +681,9 @@ $('#mini-info').onclick = () => { sheetKind = 'player'; $('#sheet').hidden = fal
     render();
   }
   // Check Dropbox for moved/new files whenever the app comes back to the foreground, and every 10 minutes.
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { Lib.sync(); Lists.pull(); } });
+  // Going to the background is the last reliable moment before iOS may kill the app: save the position then.
+  document.addEventListener('visibilitychange', () => { if (document.hidden) Player.saveState(); else { Lib.sync(); Lists.pull(); } });
+  window.addEventListener('pagehide', () => Player.saveState());
   setInterval(() => { if (!document.hidden) Lib.sync(); }, 10 * 60 * 1000);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
