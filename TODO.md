@@ -5,31 +5,35 @@ Ideas and planned work for Bait Box. Move an item to "Done" with its commit when
 ## Planned
 
 ### Gapless playback
-Live recordings are often split into tracks at segues; today there is an audible gap between tracks because the
-next track is only started from the `<audio>` `ended` event (`Player.next`).
+Live recordings are often split into tracks at segues. Without gapless playback there is an audible gap because the
+next track only starts from the `<audio>` `ended` event (`Player.next`).
 
-**Design (proposed).** Keep one `<audio>` element so lock-screen playback and Media Session keep working, but feed
-it from a Media Source (`ManagedMediaSource` on iOS 17.1+, `MediaSource` on the Mac) instead of a URL:
-- Fetch each track in Range chunks from its temporary link and append to a single `SourceBuffer`; set
-  `timestampOffset` to the end of the previous track so the next one continues on the same timeline.
-- Trim encoder padding with `appendWindowStart`/`appendWindowEnd`: MP3 delay/padding from the LAME/Xing header,
-  AAC from `iTunSMPB` or the MP4 edit list. Without this, MP3/AAC joins click or leave a few ms of silence.
-- Formats MSE won't take directly get rewrapped in the browser: raw FLAC → fragmented MP4 (`fLaC` sample entry, same
-  audio frames, no decoding). WAV/AIFF are rare enough to keep on today's non-gapless path.
-- Track changes become time markers on one stream: the UI, Media Session metadata, history and resume follow the
-  playhead crossing a boundary rather than the `ended` event.
-- Gapless only where it matters: the next track in queue order (not after skips or in shuffle) and the same format
-  family; anything else falls back to today's path.
-- This also gives chunked buffering (see the cellular item): only a bounded amount ahead is fetched.
-- Web Audio is not the route: decoding whole tracks costs hundreds of MB for a 20-minute jam, and iOS can suspend it
-  with the screen locked.
+**How it works (`Gapless` in app.js, MP3 only, beta switch in Settings).** One `<audio>` element is fed from a Media
+Source (`ManagedMediaSource` on iOS, `MediaSource` elsewhere), so lock-screen playback and Media Session still work:
+- Each track is fetched in Range chunks and appended to one `SourceBuffer` in `sequence` mode; `timestampOffset`
+  places it right after the previous one, and only ~60 s ahead is fetched.
+- The Xing/Info frame is never appended; LAME encoder delay/padding are trimmed with the append window.
+- Track changes follow the playhead crossing a boundary (`Gapless.onTime`), not the `ended` event.
+- Only the next track in queue order joins the stream, and only if it's also an MP3; otherwise the stream ends and
+  `Player.next` continues on the plain path. Any failure before playback falls back to the plain path too.
+- Whether the browser's decoder already removed its own 529-sample delay varies (Chrome does), so a **join check**
+  measures it on each device when gapless is switched on: two halves of `test/join-*.mp3` are joined in a separate
+  `<audio>` element, recorded through Web Audio, and scored for silence and clicks.
+
+**Device support** (Playback support report). iOS Safari 27: MSE accepts MP3, AAC (MP4 and ADTS), ALAC in MP4 and
+Opus in WebM; not FLAC (raw or in MP4), WAV, AIFF or PCM. Plain `.m4a` files are not fragmented MP4, so MSE won't
+take them as they are.
 
 **Steps.**
-- [x] Settings → Playback support: reports what `<audio>` and MSE accept on this device, plus library formats.
-- [ ] Run it on the iPhone (home-screen app) and the Mac; record results here.
-- [ ] Prototype: two consecutive tracks of the main library format joined through MSE, checked by ear on the
-      iPhone with the screen locked.
-- [ ] Build it into `Player` with the fallback path; then FLAC rewrapping if the library needs it.
+- [x] Settings → Playback support report.
+- [x] MP3 gapless engine with fallback, join check, Settings switch. Verified in Chrome: CBR, VBR and ID3-tagged
+      files join with no silence or click; fallback to a WAV, resume mid-track, far seek and "Play next" work.
+- [ ] On the iPhone: run the join check (it tells us Safari's decoder delay), then listen across real segues with
+      the screen locked, including lock-screen controls and track titles changing at the join.
+- [ ] `.m4a` (AAC/ALAC): remux to fragmented MP4 in the browser (moov → init segment, samples → fragments) and trim
+      priming via the edit list / `iTunSMPB`.
+- [ ] AirPlay: `ManagedMediaSource` requires `disableRemotePlayback` unless an alternate plain-URL `<source>` is
+      given; add that so AirPlay works while gapless is on.
 
 ### Transport controls
 Full player has −15 / prev / play-pause / next / +30 and a large seek slider that seeks on release. Remaining:
@@ -50,11 +54,10 @@ downloads the *whole* next track (up to `PREFETCH_MAX`, 120 MB) as soon as the c
 spends data on tracks that get skipped, competes with the current stream, and can hold two large tracks in memory.
 - [ ] Fetch ahead in chunks (HTTP Range requests on the temporary link) and only keep a bounded amount buffered:
       enough of the current track to survive a weak signal, plus the opening of the next track for a clean switch.
-- [ ] Fold this into the gapless design: with MSE the app controls exactly what is appended and when, and
-      `ManagedMediaSource` tells the page when the system wants it to buffer or stop (`startstreaming` / `endstreaming`).
+- [x] Gapless (MP3) already streams this way: Range chunks, ~60 s ahead, and it follows `ManagedMediaSource`'s
+      `streaming` flag. Extend the same approach to the plain path.
 - [ ] Safari has no Network Information API, so the app can't tell cellular from Wi-Fi. Options: measure throughput
       and adapt, and/or a "Save data" setting.
-- [ ] Check which formats iOS MSE accepts; raw `.flac`/`.wav` files may need a different path than MP3/AAC.
 
 ### Caching audio on the device
 Nothing is cached between plays today: every play fetches from Dropbox again, and nothing plays without a connection.
@@ -66,6 +69,9 @@ Nothing is cached between plays today: every play fetches from Dropbox again, an
 
 ## Smaller
 
+- [ ] Sign-in feedback: after tapping "Sign in with Dropbox" the button disappears and nothing shows that anything is
+      happening until the scan starts. Show "Signing in…" on tap and while the token is exchanged on return, then go
+      straight to the scanning message.
 - [ ] `CFG` comment mentions a `config.js` that does not exist.
 - [ ] Playlists merge last-write-wins per playlist, so simultaneous edits on two devices drop one side.
 

@@ -280,12 +280,19 @@ const Player = {
   get cur() { return this.order.length ? Lib.tracks.get(this.queue[this.order[this.pos]]) || null : null; },
   idAt(i) { return i >= 0 && i < this.order.length ? this.queue[this.order[i]] : null; },
   // Position and length of the current track, also after a restart when the track isn't loaded into <audio> yet.
-  get time() { return audio.src && !this._failed ? audio.currentTime || 0 : this._resumeAt || 0; },
-  get duration() { return isFinite(audio.duration) && audio.duration ? audio.duration : this._resumeDur || 0; },
+  get time() {
+    if (Gapless.active) return Gapless.trackTime();
+    return audio.src && !this._failed ? audio.currentTime || 0 : this._resumeAt || 0;
+  },
+  get duration() {
+    if (Gapless.active) return Gapless.trackDur() || this._resumeDur || 0;
+    return isFinite(audio.duration) && audio.duration ? audio.duration : this._resumeDur || 0;
+  },
   seek(t) {
     if (!this.cur) return;
     const d = this.duration; t = Math.max(0, d ? Math.min(t, d - 0.5) : t);
-    if (audio.src && !this._failed) audio.currentTime = t; else this._resumeAt = t;
+    if (Gapless.active) { if (!Gapless.seek(t)) return this.load(t, !audio.paused); }
+    else if (audio.src && !this._failed) audio.currentTime = t; else this._resumeAt = t;
     UI.progress(); this.saveState();
   },
   skipBy(s) { this.seek(this.time + s); },
@@ -310,23 +317,31 @@ const Player = {
     this.order = this.queue.map((_, i) => i);
     if (this.shuffle) { this.order.splice(curIdx, 1); shuffleArr(this.order); this.order.unshift(curIdx); this.pos = 0; }
     else this.pos = Math.max(0, curIdx);
-    this.dropPre(); this.prefetch(); this.saveState(); UI.updatePlayer();
+    Gapless.reorder(); this.dropPre(); this.prefetch(); this.saveState(); UI.updatePlayer();
   },
   async load(startAt = 0, autoplay = true) {
     const t = this.cur; if (!t) return;
+    this._startAt = startAt; this._failed = false; this._resumeAt = 0; this._resumeDur = 0;
+    if (Gapless.handles(t)) {
+      try { await Gapless.start(this.pos, startAt); return this.started(t, autoplay); }
+      catch (e) { if (e.name === 'AbortError') return; console.warn('gapless start failed, using plain playback', e); }
+    }
+    Gapless.stop();
     let src;
     if (this.pre && this.pre.id === t.id) { src = this.pre.blob ? URL.createObjectURL(this.pre.blob) : this.pre.url; this.pre.used = true; }
     try { src = src || await this.link(t.id); }
     catch (e) { console.error(e); setStatus('Could not open ' + t.n); return this.skipBroken(); }
     if (this._objUrl && this._objUrl !== src) URL.revokeObjectURL(this._objUrl);
     this._objUrl = src.startsWith('blob:') ? src : null;
-    this._startAt = startAt; this._failed = false; this._resumeAt = 0; this._resumeDur = 0;
     audio.src = src;
     if (startAt) { const seek = () => { audio.currentTime = startAt; audio.removeEventListener('loadedmetadata', seek); }; audio.addEventListener('loadedmetadata', seek); }
+    return this.started(t, autoplay);
+  },
+  async started(t, autoplay) {
     this.setMeta(t);
     if (autoplay) { try { await audio.play(); } catch (e) { console.warn('play()', e); } }
     this.logHistory(t); this.saveState(); UI.updatePlayer(); UI.markPlaying();
-    this.prefetch();
+    if (Gapless.active) this.dropPre(); else this.prefetch();
   },
   skipBroken() { if (this.pos < this.order.length - 1) { this.pos++; return this.load(0, true); } },
   next(auto = false) {
@@ -342,7 +357,7 @@ const Player = {
   // Fetch the next track into memory so the switch is instant (and works with the screen locked).
   async prefetch() {
     const id = this.idAt(this.pos + 1);
-    if (!id || (this.pre && this.pre.id === id)) return;
+    if (!id || (this.pre && this.pre.id === id) || Gapless.handles(Lib.tracks.get(id))) return; // gapless streams it instead
     this.dropPre();
     const t = Lib.tracks.get(id); const pre = { id, controller: new AbortController() }; this.pre = pre;
     try {
@@ -380,12 +395,294 @@ const Player = {
   async toggle() {
     if (!this.cur) return;
     if (!audio.src || this._failed) { const at = this._resumeAt || 0; this._resumeAt = 0; return this.load(at, true); }
-    if (audio.paused) { try { await audio.play(); } catch (e) { this.load(audio.currentTime, true); } } else audio.pause();
+    if (audio.paused) { try { await audio.play(); } catch (e) { this.load(this.time, true); } } else audio.pause();
   },
 };
 function shuffleArr(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 function mimeFor(n) { return ({ mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac', wav: 'audio/wav', aif: 'audio/aiff', aiff: 'audio/aiff', ogg: 'audio/ogg', opus: 'audio/ogg', caf: 'audio/x-caf' })[ext(n)] || 'audio/mpeg'; }
 function prettyName(n) { return stripExt(n).replace(/_/g, ' '); }
+
+// ---------------------------------------------------------------- MP3 header parsing (for gapless)
+const Mp3 = {
+  // Layer III frame header at b[i], or null.
+  frame(b, i) {
+    if (i + 4 > b.length || b[i] !== 0xff || (b[i + 1] & 0xe0) !== 0xe0) return null;
+    const ver = (b[i + 1] >> 3) & 3, layer = (b[i + 1] >> 1) & 3, bri = b[i + 2] >> 4, sri = (b[i + 2] >> 2) & 3;
+    if (ver === 1 || layer !== 1 || bri === 0 || bri === 15 || sri === 3) return null;
+    const v1 = ver === 3;
+    const br = (v1 ? [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+                   : [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160])[bri] * 1000;
+    const sr = [44100, 48000, 32000][sri] / (v1 ? 1 : ver === 2 ? 2 : 4);
+    const spf = v1 ? 1152 : 576;
+    return { v1, sr, br, spf, len: Math.floor((spf / 8) * br / sr) + ((b[i + 2] >> 1) & 1), mono: b[i + 3] >> 6 === 3 };
+  },
+  // First offset in b (from `from`) where two consecutive valid frames start; -1 if none.
+  sync(b, from = 0) {
+    for (let i = from; i < b.length - 4; i++) { const f = this.frame(b, i); if (f && (i + f.len + 4 > b.length || this.frame(b, i + f.len))) return i; }
+    return -1;
+  },
+  id3Size(b) { return b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33 ? 10 + ((b[6] & 127) << 21 | (b[7] & 127) << 14 | (b[8] & 127) << 7 | (b[9] & 127)) + (b[5] & 0x10 ? 10 : 0) : 0; },
+  // Audio layout from the start of a file: where frames begin, and from the Xing/Info + LAME tag (if present)
+  // the frame count, seek table and encoder delay/padding needed to trim the join between tracks.
+  parse(b, from) {
+    const i = this.sync(b, from); if (i < 0) return null;
+    const f = this.frame(b, i);
+    const info = { start: i, sr: f.sr, br: f.br, spf: f.spf, frames: 0, toc: null, delay: 0, padding: 0, lame: false };
+    const x = i + 4 + (f.v1 ? (f.mono ? 17 : 32) : (f.mono ? 9 : 17));
+    const tag = String.fromCharCode(...b.subarray(x, x + 4));
+    if (tag === 'Xing' || tag === 'Info') {
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength); const flags = dv.getUint32(x + 4); let o = x + 8;
+      if (flags & 1) { info.frames = dv.getUint32(o); o += 4; }
+      if (flags & 2) o += 4;
+      if (flags & 4) { info.toc = b.slice(o, o + 100); o += 100; }
+      if (flags & 8) o += 4;
+      if (/^(LAME|Lavc|Lavf|L3.9)/.test(String.fromCharCode(...b.subarray(o, o + 4)))) {
+        info.lame = true; info.delay = (b[o + 21] << 4) | (b[o + 22] >> 4); info.padding = ((b[o + 22] & 15) << 8) | b[o + 23];
+      }
+      info.start = i + f.len; // the Xing/Info frame carries no audio: never append it
+    }
+    return info;
+  },
+  // Byte offset for a time in the track, from the Xing seek table or (CBR) proportionally.
+  offsetFor(info, t) {
+    if (!info.dur || t <= 0) return info.start;
+    const len = info.end - info.start, p = Math.min(99.9, (t / info.dur) * 100);
+    if (!info.toc) return info.start + Math.floor((p / 100) * len);
+    const a = Math.floor(p), fa = info.toc[a], fb = a < 99 ? info.toc[a + 1] : 256;
+    return info.start + Math.floor(((fa + (fb - fa) * (p - a)) / 256) * len);
+  },
+};
+
+// Join check: MP3 decoders differ in whether they already remove their own 529-sample delay (Chrome does), so the
+// right trim is measured per browser. Two halves of one test tone are joined in a separate <audio> element (the
+// player's own element is never routed through Web Audio, which iOS can suspend in the background), recorded, and
+// scored for silence and clicks at the join, once per candidate delay.
+async function checkGaplessJoin() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC || !Gapless.supported()) throw new Error('not supported here');
+  const files = await Promise.all(['test/join-a.mp3', 'test/join-b.mp3'].map(async (u) => new Uint8Array(await (await fetch(u)).arrayBuffer())));
+  const ctx = new AC(); await ctx.resume();
+  try {
+    const results = [];
+    for (const delay of [0, 529]) results.push({ delay, ...(await joinOnce(ctx, files, delay)) });
+    const ok = results.filter((r) => r.silenceMs < 1 && r.clickRatio < 1.6).sort((a, b) => a.silenceMs - b.silenceMs || a.clickRatio - b.clickRatio);
+    return { delay: ok.length ? ok[0].delay : null, results, at: Date.now() };
+  } finally { ctx.close(); }
+}
+async function joinOnce(ctx, files, decoderDelay) {
+  const el = document.createElement('audio'); el.disableRemotePlayback = true; el.setAttribute('playsinline', '');
+  const ms = new MSE(); el.src = URL.createObjectURL(ms);
+  await new Promise((r) => ms.addEventListener('sourceopen', r, { once: true }));
+  const sb = ms.addSourceBuffer('audio/mpeg'); sb.mode = 'sequence';
+  const settled = () => new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
+  let T = 0, join = 0;
+  for (const bytes of files) {
+    join = T;
+    const info = Mp3.parse(bytes, Mp3.id3Size(bytes));
+    const dur = (info.frames * info.spf - info.delay - info.padding) / info.sr;
+    sb.appendWindowEnd = Infinity; sb.appendWindowStart = T; sb.timestampOffset = T - (info.delay + decoderDelay) / info.sr; sb.appendWindowEnd = T + dur;
+    sb.appendBuffer(bytes.subarray(info.start)); await settled();
+    T = sb.buffered.end(sb.buffered.length - 1);
+  }
+  ms.endOfStream();
+  const src = ctx.createMediaElementSource(el), proc = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain();
+  mute.gain.value = 0; src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  const rec = []; proc.onaudioprocess = (e) => rec.push(Float32Array.from(e.inputBuffer.getChannelData(0)));
+  el.currentTime = Math.max(0, join - 0.6); // just before the join
+  try {
+    await el.play();
+    await Promise.race([new Promise((r) => el.addEventListener('ended', r, { once: true })), sleep(4000)]);
+    await sleep(150);
+  } finally { proc.onaudioprocess = null; el.pause(); src.disconnect(); proc.disconnect(); URL.revokeObjectURL(el.src); }
+  const x = new Float32Array(rec.reduce((n, c) => n + c.length, 0)); let o = 0; rec.forEach((c) => { x.set(c, o); o += c.length; });
+  let i0 = 0, i1 = x.length - 1; while (i0 < x.length && Math.abs(x[i0]) < 0.1) i0++; while (i1 > i0 && Math.abs(x[i1]) < 0.1) i1--;
+  if (i1 - i0 < ctx.sampleRate * 0.3) return { silenceMs: Infinity, clickRatio: Infinity, note: 'nothing recorded' };
+  let run = 0, maxRun = 0, runEnd = 0, maxStep = 0, stepAt = 0;
+  const edge = Math.round(ctx.sampleRate * 0.05); // skip start/stop transients of the recording itself
+  for (let i = i0 + edge; i <= i1 - edge; i++) {
+    const d = Math.abs(x[i] - x[i - 1]); if (d > maxStep) { maxStep = d; stepAt = i; }
+    if (Math.abs(x[i]) < 0.01) { if (++run > maxRun) { maxRun = run; runEnd = i; } } else run = 0;
+  }
+  const smooth = (2 * Math.PI * 330 * 0.6) / ctx.sampleRate; // largest step a clean 330 Hz tone makes (MP3 peaks ~0.57)
+  const at = (i) => Math.round(((i - i0) / ctx.sampleRate) * 1000); // position in the recording; the join is near 600 ms
+  return { silenceMs: +((maxRun / ctx.sampleRate) * 1000).toFixed(2), silenceAt: at(runEnd), clickRatio: +(maxStep / smooth).toFixed(2), clickAt: at(stepAt) };
+}
+
+// ---------------------------------------------------------------- gapless playback (Media Source Extensions)
+// Consecutive MP3 tracks are appended to one SourceBuffer on one timeline, so <audio> (and with it lock-screen
+// playback and Media Session) plays straight through the join. Each track's encoder delay/padding is trimmed with
+// the append window. Data is fetched in Range chunks and only GAP_AHEAD seconds ahead, which also keeps cellular
+// use bounded. Anything else (other formats, errors) falls back to the plain <audio src> path in Player.load.
+const MSE = window.ManagedMediaSource || window.MediaSource;
+const GAP_AHEAD = 60, GAP_CHUNK = 512 * 1024, GAP_FIRST = 128 * 1024;
+const Gapless = {
+  on: false, // user setting (Settings → Gapless playback)
+  decoderDelay: 0, // decoder delay still in the output, in samples; Chrome removes its own (0). Measured by the join check.
+  check: null,      // last join-check result
+  ms: null, sb: null, url: null, ctl: null,
+  segs: [], cur: 0, // tracks on the timeline: {pos, id, at, start, end?, info?, next?, done?}
+  T: 0,             // timeline position where the next track will start
+  get active() { return !!this.ms; },
+  get managed() { return !!window.ManagedMediaSource && this.ms instanceof window.ManagedMediaSource; },
+  supported() { try { return !!MSE && MSE.isTypeSupported('audio/mpeg'); } catch (e) { return false; } },
+  handles(t) { return this.on && !!t && ext(t.n) === 'mp3' && this.supported(); },
+
+  // Start a new stream at queue position `pos`, `at` seconds into that track. Resolves once audio is buffered.
+  start(pos, at = 0) {
+    this.stop();
+    const ms = new MSE(); this.ms = ms; this.ctl = new AbortController();
+    this.segs = [{ pos, id: Player.idAt(pos), at, start: 0 }]; this.cur = 0; this.T = 0; this.cut = null; this.closed = false;
+    const ready = new Promise((res, rej) => { this._ready = res; this._fail = rej; });
+    if (this.managed) { audio.disableRemotePlayback = true; ms.addEventListener('startstreaming', () => this.feed()); }
+    ms.addEventListener('sourceopen', () => {
+      if (ms !== this.ms) return;
+      try { this.sb = ms.addSourceBuffer('audio/mpeg'); this.sb.mode = 'sequence'; } catch (e) { return this._fail(e); }
+      this.feed();
+    }, { once: true });
+    this.url = URL.createObjectURL(ms); audio.src = this.url;
+    return ready;
+  },
+  stop() {
+    if (!this.ms) return;
+    if (this._fail) this._fail(new DOMException('stopped', 'AbortError'));
+    this.ctl.abort(); URL.revokeObjectURL(this.url);
+    this.ms = this.sb = this.url = this._ready = this._fail = null; this.segs = [];
+    audio.disableRemotePlayback = false;
+  },
+  seg() { return this.segs[this.cur] || null; },
+  trackTime() { const s = this.seg(); return s ? Math.max(0, audio.currentTime - s.start) : 0; },
+  trackDur() { const s = this.seg(); return !s ? 0 : s.end != null ? s.end - s.start : (s.info && s.info.dur) || 0; },
+  // Seek within the current track if that part is buffered; false means the caller should restart the stream there.
+  seek(t) {
+    const s = this.seg(); if (!s) return false;
+    const target = s.start + t, b = audio.buffered;
+    for (let i = 0; i < b.length; i++) if (target >= b.start(i) && target < b.end(i) - 0.05) { audio.currentTime = target; return true; }
+    return false;
+  },
+  // Queue order changed (shuffle, "play next"): forget tracks appended after the current one.
+  reorder() {
+    const s = this.seg(); if (!s) return;
+    s.pos = Player.pos;
+    if (this.segs.length > this.cur + 1) {
+      this.segs.length = this.cur + 1; this.ctl.abort(); this.ctl = new AbortController();
+      if (s.done) { this.cut = s.end; this.T = s.end; }
+      this.closed = false;
+    }
+    this.feed();
+  },
+  // Follow the playhead across track boundaries.
+  onTime() {
+    if (!this.ms) return;
+    let k = this.cur;
+    while (k + 1 < this.segs.length && audio.currentTime >= this.segs[k + 1].start) k++;
+    if (k !== this.cur) {
+      this.cur = k; Player.pos = this.segs[k].pos; const t = Player.cur;
+      if (t) { Player.setMeta(t); Player.logHistory(t); }
+      Player.saveState(); UI.updatePlayer(); UI.markPlaying();
+    }
+    this.feed();
+  },
+
+  // ---- feeding the SourceBuffer
+  bufEnd() { const b = this.sb && this.sb.buffered; return b && b.length ? b.end(b.length - 1) : 0; },
+  idle() { const sb = this.sb; return !sb || !sb.updating ? Promise.resolve() : new Promise((r) => sb.addEventListener('updateend', r, { once: true })); },
+  async op(fn) {
+    await this.idle();
+    const sb = this.sb; if (!sb) return;
+    await new Promise((res, rej) => {
+      const done = () => { sb.removeEventListener('updateend', done); sb.removeEventListener('error', bad); res(); };
+      const bad = () => { sb.removeEventListener('updateend', done); sb.removeEventListener('error', bad); rej(new Error('SourceBuffer error')); };
+      sb.addEventListener('updateend', done); sb.addEventListener('error', bad);
+      try { fn(sb); } catch (e) { sb.removeEventListener('updateend', done); sb.removeEventListener('error', bad); rej(e); }
+    });
+  },
+  async feed() {
+    if (this.feeding) { this.again = true; return; }
+    this.feeding = true; const ms = this.ms;
+    try {
+      while (ms === this.ms && ms.readyState !== 'closed') {
+        if (this.cut != null) { const c = this.cut; this.cut = null; await this.op((sb) => sb.remove(c, Infinity)); continue; }
+        if (this.managed && !ms.streaming && !this._ready) break; // once playing, fetch only while the system wants data
+        if (this.bufEnd() - audio.currentTime > GAP_AHEAD) break;
+        let s = this.segs[this.segs.length - 1];
+        if (s.done) {
+          s = this.nextSeg();
+          if (!s) { if (!this.closed && ms.readyState === 'open') { this.closed = true; await this.idle(); ms.endOfStream(); } break; }
+        }
+        await this.chunk(s, ms);
+      }
+    } catch (e) {
+      if (e.name !== 'AbortError' && ms === this.ms) this.error(e);
+    } finally {
+      this.feeding = false;
+      if (this.again) { this.again = false; if (ms === this.ms) this.feed(); }
+    }
+  },
+  // The next track joins the stream only if it plays next in queue order and is also an MP3.
+  nextSeg() {
+    const last = this.segs[this.segs.length - 1], pos = last.pos + 1, t = Lib.tracks.get(Player.idAt(pos));
+    if (!this.handles(t)) return null;
+    const s = { pos, id: t.id, at: 0, start: this.T }; this.segs.push(s); return s;
+  },
+  async get(s, from, to) {
+    for (let i = 0; ; i++) {
+      const r = await fetch(await Player.link(s.id), { headers: { Range: `bytes=${from}-${to}` }, signal: this.ctl.signal });
+      if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
+      if (r.ok) return new Uint8Array(await r.arrayBuffer()).subarray(from, to + 1); // server ignored Range
+      if (i >= 2) throw new Error(`fetch ${r.status}`);
+      Player.linkCache.delete(s.id); await sleep(500 * (i + 1)); // expired link or a blip: fresh link, retry
+    }
+  },
+  async chunk(s, ms) {
+    const t = Lib.tracks.get(s.id); if (!t) throw new Error('track gone');
+    if (!s.info) {
+      // Read the header: skip ID3v2 (can be large with cover art), parse Xing/LAME, work out duration and trims.
+      let base = 0, head = await this.get(s, 0, Math.min(t.s, 65536) - 1);
+      const id3 = Mp3.id3Size(head);
+      if (id3 && id3 + 8192 > head.length && id3 < t.s) { base = id3; head = await this.get(s, id3, Math.min(t.s, id3 + 65536) - 1); }
+      const info = Mp3.parse(head, base ? 0 : id3); if (!info) throw new Error('no MP3 frames');
+      info.start += base; info.end = t.s;
+      info.dur = info.frames ? (info.frames * info.spf - (info.lame ? info.delay + info.padding : 0)) / info.sr
+        : ((info.end - info.start) * 8) / info.br;
+      s.info = info; s.trim = info.lame ? (info.delay + this.decoderDelay) / info.sr : 0;
+      s.next = s.at > 0 ? Mp3.offsetFor(info, s.at) : info.start; s.align = s.next > info.start; s.first = true;
+      if (ms !== this.ms) return;
+    }
+    const to = Math.min(s.info.end, s.next + (s === this.segs[0] && s.first ? GAP_FIRST : GAP_CHUNK)) - 1;
+    let bytes = await this.get(s, s.next, to);
+    if (ms !== this.ms || !this.segs.includes(s)) return;
+    if (s.align) { const k = Mp3.sync(bytes); if (k > 0) bytes = bytes.subarray(k); s.align = false; }
+    if (s.first) {
+      // Place the track on the timeline. Mid-track starts (resume, far seeks) use the estimated time, untrimmed.
+      const mid = s.at > 0, d = s.info.dur;
+      await this.idle(); if (ms !== this.ms) return;
+      this.sb.appendWindowEnd = Infinity; this.sb.appendWindowStart = Math.max(0, s.start);
+      this.sb.timestampOffset = mid ? s.start + s.at : s.start - s.trim;
+      if (!mid && s.trim && d) this.sb.appendWindowEnd = s.start + d;
+    }
+    await this.trimBehind();
+    await this.op((sb) => sb.appendBuffer(bytes));
+    if (s.first) {
+      s.first = false;
+      if (this._ready && s === this.segs[0]) { if (s.at > 0) audio.currentTime = s.start + s.at; this._ready(); this._ready = null; this._fail = null; }
+    }
+    s.next = to + 1;
+    if (s.next >= s.info.end) { s.done = true; s.end = this.T = this.bufEnd(); }
+  },
+  // Drop audio well behind the playhead so the buffer stays small (Chrome caps audio SourceBuffers at ~12 MB).
+  async trimBehind() {
+    const b = this.sb.buffered, keep = audio.currentTime - 30;
+    if (b.length && b.start(0) < keep - 10) await this.op((sb) => sb.remove(0, keep));
+  },
+  error(e) {
+    console.warn('gapless', e);
+    if (this._fail) return this._fail(e); // nothing playing yet: Player.load falls back to the plain path
+    // Mid-stream: end here so 'ended' moves on through Player.next, which can fall back per track.
+    const last = this.segs[this.segs.length - 1];
+    if (last && !last.done && last !== this.seg()) this.segs.pop();
+    if (this.ms && this.ms.readyState === 'open' && !this.sb.updating) { this.closed = true; try { this.ms.endOfStream(); } catch (x) { /* ignore */ } }
+  },
+};
 
 audio.addEventListener('ended', () => Player.next(true));
 audio.addEventListener('play', () => UI.updatePlayer());
@@ -394,15 +691,17 @@ audio.addEventListener('error', async () => {
   // Most often an expired temporary link: get a fresh one and continue where we were.
   const t = Player.cur; if (!t || Player._failed) return;
   Player._failed = true; Player.linkCache.delete(t.id);
-  const at = audio.currentTime || Player._startAt || 0;
+  const at = Player.time || Player._startAt || 0;
   try { await Player.link(t.id); Player._failed = false; Player.load(at, true); } catch (e) { setStatus('Playback error'); }
 });
 let lastSave = 0;
 audio.addEventListener('timeupdate', () => {
+  Gapless.onTime();
   UI.progress();
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); Player.saveState(); }
-  if ('mediaSession' in navigator && navigator.mediaSession.setPositionState && isFinite(audio.duration)) {
-    try { navigator.mediaSession.setPositionState({ duration: audio.duration, position: Math.min(audio.currentTime, audio.duration), playbackRate: 1 }); } catch (e) { /* ignore */ }
+  const d = Player.duration;
+  if ('mediaSession' in navigator && navigator.mediaSession.setPositionState && d) {
+    try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(Player.time, d), playbackRate: 1 }); } catch (e) { /* ignore */ }
   }
 });
 if ('mediaSession' in navigator) {
@@ -545,6 +844,11 @@ async function renderSettings() {
     <p class="note">Audio inside folders with these names is not listed (recording-project stems and the like). One per line. Changes apply on the next full rescan.</p>
     <textarea id="excl">${esc(CFG.exclude.join('\n'))}</textarea>
     <div class="actions" style="padding-left:0"><button class="btn" data-act="save-excl">Save and rescan</button></div>
+    <div class="section" style="padding-left:0">Gapless playback (beta)</div>
+    ${Gapless.supported() ? `<p class="note">Plays consecutive MP3s with no gap between them, for live recordings split at segues. Other formats play as before. AirPlay is off while it's in use. Applies from the next track you start.</p>
+    <div class="actions" style="padding-left:0"><button class="btn ${Gapless.on ? 'primary' : ''}" data-act="toggle-gapless">${Gapless.on ? 'On' : 'Off'}</button>${Gapless.on ? '<button class="btn" data-act="check-gapless">Check join</button>' : ''}</div>
+    ${Gapless.on && Gapless.check ? `<pre class="support">${esc(gaplessCheckText(Gapless.check))}</pre>` : ''}`
+      : '<p class="note">Not available in this browser.</p>'}
     <div class="section" style="padding-left:0">Playback support</div>
     <p class="note">What this browser can do, to plan gapless playback. Open on each device and use Copy to share.</p>
     <pre id="support">${esc(playbackSupport())}</pre>
@@ -578,6 +882,12 @@ function playbackSupport() {
   return lines.join('\n');
 }
 
+function gaplessCheckText(c) {
+  if (c.error) return `Join check failed: ${c.error}`;
+  const head = c.delay != null ? `Join check passed: seamless with decoder delay ${c.delay}.` : 'Join check: no setting gave a clean join; using the default.';
+  return [head, '(join is at about 600 ms into each recording)', ...c.results.map((r) => `  delay ${String(r.delay).padEnd(4)} silence ${r.silenceMs} ms @${r.silenceAt}, click ${r.clickRatio}× @${r.clickAt}${r.note ? '  (' + r.note + ')' : ''}`)].join('\n');
+}
+
 // ---- sheets (track menu, add to playlist, full player)
 let sheetKind = null;
 function openSheet(html, kind = 'misc') { sheetKind = kind; $('#sheet-body').innerHTML = html; $('#sheet').hidden = false; }
@@ -594,7 +904,7 @@ function renderPlayerSheet() {
     <div class="times"><span id="t-cur"></span><span id="t-dur"></span></div>
     <div class="controls"><button class="icon skip" data-act="back15" aria-label="Back 15 seconds">−15</button><button class="icon" data-act="prev" aria-label="Previous">⏮</button>
       <button class="icon big" data-act="toggle" aria-label="${audio.paused ? 'Play' : 'Pause'}">${audio.paused ? '▶' : '⏸'}</button><button class="icon" data-act="next" aria-label="Next">⏭</button><button class="icon skip" data-act="fwd30" aria-label="Forward 30 seconds">+30</button></div>
-    <div class="controls sub"><button class="toggle ${Player.shuffle ? 'on' : ''}" data-act="toggle-shuffle">Shuffle</button><span class="note">${Player.pos + 1} of ${Player.order.length}</span><button class="toggle" data-act="track-menu" data-id="${esc(t.id)}" aria-label="More">⋯</button></div></div>
+    <div class="controls sub"><button class="toggle ${Player.shuffle ? 'on' : ''}" data-act="toggle-shuffle">Shuffle</button><span class="note">${Player.pos + 1} of ${Player.order.length}${Gapless.active ? ' · gapless' : ''}</span><button class="toggle" data-act="track-menu" data-id="${esc(t.id)}" aria-label="More">⋯</button></div></div>
     <div class="section">Up next</div>` + upcoming.map(([i, x]) => trackRow(x).replace('class="row"', `class="row" data-q="${i}"`)).join('');
   const body = $('#sheet-body'); const st = body.scrollTop; body.innerHTML = html; body.scrollTop = st;
   const seek = $('#seek');
@@ -669,7 +979,7 @@ document.addEventListener('click', async (e) => {
     case 'play-next': {
       if (!Player.cur) { closeSheet(); return Player.play([id], id, { label: 'Queue' }); }
       Player.queue.push(id); Player.order.splice(Player.pos + 1, 0, Player.queue.length - 1);
-      Player.dropPre(); Player.prefetch(); Player.saveState(); closeSheet(); setStatus('Playing next'); setTimeout(() => setStatus(''), 2000); return;
+      Gapless.reorder(); Player.dropPre(); Player.prefetch(); Player.saveState(); closeSheet(); setStatus('Playing next'); setTimeout(() => setStatus(''), 2000); return;
     }
     case 'go-folder': { const t = Lib.tracks.get(id); browsePath = t.d.slice(0, t.d.lastIndexOf('/')); tab = 'browse'; closeSheet(); document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === 'browse')); return render(); }
     case 'toggle': return Player.toggle();
@@ -681,6 +991,14 @@ document.addEventListener('click', async (e) => {
     case 'sync': await Lib.sync(); await Lists.pull(); return render();
     case 'rescan': if (confirm('Rescan all of Dropbox? This takes a few minutes.')) { await DB.del('cursor'); Lib.sync({ full: true }).then(render); render(); } return;
     case 'signout': if (confirm('Sign out of Dropbox on this device?')) { await Auth.signOut(); render(); } return;
+    case 'toggle-gapless': Gapless.on = !Gapless.on; await DB.set('gapless', Gapless.on); render(); if (!Gapless.on) return;
+    // fall through: check the join whenever gapless is switched on
+    case 'check-gapless': {
+      setStatus('Checking gapless join…');
+      try { Gapless.check = await checkGaplessJoin(); await DB.set('gaplessCheck', Gapless.check); if (Gapless.check.delay != null) Gapless.decoderDelay = Gapless.check.delay; setStatus(''); }
+      catch (err) { console.warn(err); Gapless.check = { delay: null, error: String(err.message || err), at: Date.now() }; setStatus('Join check failed'); }
+      return render();
+    }
     case 'copy-support': {
       const txt = $('#support').textContent;
       try { await navigator.clipboard.writeText(txt); setStatus('Copied'); }
@@ -703,6 +1021,9 @@ $('#mini-info').onclick = () => { sheetKind = 'player'; $('#sheet').hidden = fal
 // ---------------------------------------------------------------- boot
 (async function boot() {
   const ex = await DB.get('exclude'); if (ex) CFG.exclude = ex;
+  Gapless.on = !!(await DB.get('gapless'));
+  Gapless.check = (await DB.get('gaplessCheck')) || null;
+  if (Gapless.check && Gapless.check.delay != null) Gapless.decoderDelay = Gapless.check.delay;
   await Auth.init();
   await Auth.finishIfReturning();
   await Lists.load();

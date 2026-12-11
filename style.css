@@ -74,6 +74,6 @@ textarea { font: 13px/1.4 ui-monospace, Menlo, monospace; color: var(--text); ba
 .controls .toggle.on { color: var(--accent); }
 .progressbar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin: 10px 0; }
 .progressbar div { height: 100%; background: var(--accent); width: 0; }
-#support { font: 11px/1.4 ui-monospace, Menlo, monospace; color: var(--dim); background: var(--panel);
+#support, .support { font: 11px/1.4 ui-monospace, Menlo, monospace; color: var(--dim); background: var(--panel);
   border: 1px solid var(--line); border-radius: 10px; padding: 10px; overflow-x: auto; white-space: pre; user-select: text; -webkit-user-select: text; }
 .drag { color: var(--dim); padding: 0 6px; touch-action: none; }
