@@ -1,0 +1,54 @@
+# Bait Box
+
+Personal music player for audio files anywhere in Dropbox. Static PWA on GitHub Pages
+(https://srhaber.github.io/baitbox/), built mainly for iPhone Safari as a home-screen app, also used on the Mac.
+
+**Pushing to `main` deploys the site.** There is no staging, so treat every push to `main` as a release.
+
+## Shape
+
+No build step, no dependencies, no server, no secrets. Everything is plain files at the repo root:
+
+```
+index.html     shell: header, #view, mini player, tab bar, #sheet, <audio>
+app.js         all logic (sections below)
+style.css      dark theme, iOS safe-area insets
+sw.js          network-first app-shell cache; never touches Dropbox or audio requests
+manifest.json  PWA manifest
+icon-*.png
+```
+
+`app.js` sections, in order:
+
+| Object | Role |
+|---|---|
+| `CFG` | App key (public with PKCE), playlist state file path, folder-exclude list |
+| `DB` | IndexedDB `baitbox`: stores `tracks` (by Dropbox file id) and `kv` (token, cursor, playlists, history, player state) |
+| `Auth` | Dropbox OAuth PKCE, offline refresh token; the PKCE verifier lives in localStorage too because iOS home-screen apps can lose sessionStorage |
+| `Dbx` | `rpc`, `download`, `upload`, `link` (temporary links, valid ~4h) |
+| `Lib` | Recursive `list_folder` scan plus cursor-based incremental sync; builds the folder tree |
+| `Lists` | Playlists of Dropbox file ids, synced to `/Music/.baitbox/playlists.json`; per-playlist last-write-wins merge with tombstones |
+| `Player` | Queue/order/shuffle, prefetches the next track as a blob, Media Session lock-screen controls, resume state |
+| `UI` / `render*` | Tab views, sheets, one delegated click handler keyed on `data-act` |
+
+## Things that bite
+
+- **Dropbox scopes:** the app is scoped Full Dropbox with `files.metadata.read`, `files.content.read`,
+  `files.content.write`. Adding an endpoint that needs another scope requires changing the Dropbox app
+  and having the user sign in again.
+- **`Dropbox-API-Arg` must be ASCII.** Use `apiArg()`, not `JSON.stringify`, for content endpoints. Many paths have non-ASCII names.
+- **Moves arrive as delete(old path) + file(same id, new path)** in `Lib.apply`. Keep using file ids, never paths, as identity.
+- **Exclude list** (`CFG.exclude`) skips Logic/Pro Tools stem folders; a user's edits persist in IndexedDB and override the defaults.
+- **iOS Safari is the target.** Locked-screen playback depends on `<audio>` plus Media Session; Web Audio can be suspended in the background. Check any playback change against that.
+- **Prefetch memory:** `PREFETCH_MAX` holds whole tracks in memory as blobs. Large FLAC sets on iPhone risk the page being killed.
+- **Service worker** is network-first, so deploys show up on the next launch; the `CACHE` name only matters for clearing old entries.
+
+## Testing
+
+No test suite. Serve the folder statically (e.g. `python3 -m http.server`) and open it in a browser. Sign-in redirects to
+`location.origin + location.pathname`, which must be registered as a redirect URI in the Dropbox app, so localhost
+sign-in only works if that URI has been added there. Check UI changes in a narrow, phone-sized viewport.
+
+## Planned work
+
+`TODO.md` is the running list (gapless playback, transport controls, resume). Update it as items ship.
