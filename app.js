@@ -3,7 +3,7 @@
 
 // Bump with every change to the app (YYYY.MM.DD-n). Shown in Settings → About and at the top of Diagnostics, so a
 // pasted report says which code produced it.
-const APP_VERSION = '2026.12.11-1';
+const APP_VERSION = '2026.12.11-2';
 
 // ---------------------------------------------------------------- config
 // The Dropbox "App key" is public by design with PKCE (there is no secret). Set it in config.js
@@ -285,17 +285,20 @@ const Player = {
   idAt(i) { return i >= 0 && i < this.order.length ? this.queue[this.order[i]] : null; },
   // Position and length of the current track, also after a restart when the track isn't loaded into <audio> yet.
   get time() {
+    if (Seamless.active) return Seamless.trackTime();
     if (Gapless.active) return Gapless.trackTime();
     return audio.src && !this._failed ? audio.currentTime || 0 : this._resumeAt || 0;
   },
   get duration() {
+    if (Seamless.active) return Seamless.trackDur() || this._resumeDur || 0;
     if (Gapless.active) return Gapless.trackDur() || this._resumeDur || 0;
     return isFinite(audio.duration) && audio.duration ? audio.duration : this._resumeDur || 0;
   },
   seek(t) {
     if (!this.cur) return;
     const d = this.duration; t = Math.max(0, d ? Math.min(t, d - 0.5) : t);
-    if (Gapless.active) { if (!Gapless.seek(t)) return this.load(t, !audio.paused); }
+    if (Seamless.active) Seamless.seek(t);
+    else if (Gapless.active) { if (!Gapless.seek(t)) return this.load(t, !audio.paused); }
     else if (audio.src && !this._failed) audio.currentTime = t; else this._resumeAt = t;
     UI.progress(); this.saveState();
   },
@@ -314,6 +317,8 @@ const Player = {
     else this.pos = start;
     this.dropPre();
   },
+  get paused() { return Seamless.active ? Seamless.paused : audio.paused; },
+  pause() { if (Seamless.active) Seamless.pause(); else audio.pause(); },
   play(ids, startId, opts) { this.setQueue(ids, startId, opts); return this.load(0, true); },
   toggleShuffle() {
     const curIdx = this.order[this.pos];
@@ -321,11 +326,17 @@ const Player = {
     this.order = this.queue.map((_, i) => i);
     if (this.shuffle) { this.order.splice(curIdx, 1); shuffleArr(this.order); this.order.unshift(curIdx); this.pos = 0; }
     else this.pos = Math.max(0, curIdx);
-    Gapless.reorder(); this.dropPre(); this.prefetch(); this.saveState(); UI.updatePlayer();
+    Gapless.reorder(); Seamless.reorder(); this.dropPre(); this.prefetch(); this.saveState(); UI.updatePlayer();
   },
   async load(startAt = 0, autoplay = true) {
     const t = this.cur; if (!t) return;
     this._startAt = startAt; this._failed = false; this._resumeAt = 0; this._resumeDur = 0;
+    if (Seamless.handles(t)) {
+      Gapless.stop(); audio.pause(); audio.removeAttribute('src');
+      try { await Seamless.start(this.pos, startAt, autoplay); return this.started(t, autoplay); }
+      catch (e) { if (e.name === 'AbortError') return; Seamless.lastError = `${e.name}: ${e.message}`; console.warn('seamless start failed, using plain playback', e); }
+    }
+    Seamless.stop();
     if (Gapless.handles(t)) {
       try { await Gapless.start(this.pos, startAt); return this.started(t, autoplay); }
       catch (e) { if (e.name === 'AbortError') return; Gapless.lastError = `start: ${e.name}: ${e.message}`; console.warn('gapless start failed, using plain playback', e); }
@@ -343,9 +354,9 @@ const Player = {
   },
   async started(t, autoplay) {
     this.setMeta(t);
-    if (autoplay) { try { await audio.play(); } catch (e) { console.warn('play()', e); } }
+    if (autoplay && !Seamless.active) { try { await audio.play(); } catch (e) { console.warn('play()', e); } }
     this.logHistory(t); this.saveState(); UI.updatePlayer(); UI.markPlaying();
-    if (Gapless.active) this.dropPre(); else this.prefetch();
+    if (Gapless.active || Seamless.active) this.dropPre(); else this.prefetch();
   },
   skipBroken() { if (this.pos < this.order.length - 1) { this.pos++; return this.load(0, true); } },
   next(auto = false) {
@@ -361,7 +372,8 @@ const Player = {
   // Fetch the next track into memory so the switch is instant (and works with the screen locked).
   async prefetch() {
     const id = this.idAt(this.pos + 1);
-    if (!id || (this.pre && this.pre.id === id) || Gapless.handles(Lib.tracks.get(id))) return; // gapless streams it instead
+    const nt = Lib.tracks.get(id);
+    if (!id || (this.pre && this.pre.id === id) || Gapless.handles(nt) || Seamless.handles(nt)) return; // gapless loads it instead
     this.dropPre();
     const t = Lib.tracks.get(id); const pre = { id, controller: new AbortController() }; this.pre = pre;
     try {
@@ -398,6 +410,7 @@ const Player = {
   },
   async toggle() {
     if (!this.cur) return;
+    if (Seamless.active) return Seamless.toggle();
     if (!audio.src || this._failed) { const at = this._resumeAt || 0; this._resumeAt = 0; return this.load(at, true); }
     if (audio.paused) { try { await audio.play(); } catch (e) { this.load(this.time, true); } } else audio.pause();
   },
@@ -583,6 +596,134 @@ async function joinOnce(ctx, el, files, opts) {
 // playback and Media Session) plays straight through the join. Each track's encoder delay/padding is trimmed with
 // the append window. Data is fetched in Range chunks and only GAP_AHEAD seconds ahead, which also keeps cellular
 // use bounded. Anything else (other formats, errors) falls back to the plain <audio src> path in Player.load.
+// ---------------------------------------------------------------- sample-exact gapless for lossless files
+// WAV/AIFF/FLAC have no encoder delay or padding, so tracks bounced from one session join exactly when each starts
+// on the sample where the previous one ends. Safari's Media Source Extensions take none of these formats, so they
+// play through Web Audio instead: each track is downloaded whole and decoded, and the next one is scheduled to start
+// at the exact end of the current one. Only the current and next tracks are held in memory.
+const SEAMLESS_EXT = ['wav', 'aif', 'aiff', 'flac'];
+const Seamless = {
+  ctx: null, gen: 0, lastError: null,
+  items: [],    // scheduled tracks, in order: {pos, id, buf, src, t0 (context time of the track's 0:00)}
+  paused: false,
+  get active() { return this.items.length > 0; },
+  handles(t) { return Gapless.on && !!t && SEAMLESS_EXT.includes(ext(t.n)) && !!(window.AudioContext || window.webkitAudioContext); },
+  // iOS starts audio only inside a tap, so the context is made and resumed from the click handler.
+  unlock() {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    if (!this.ctx) {
+      // 'playback' lets it keep sounding with the ring switch on silent and, ideally, with the screen locked.
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
+      this.ctx = new AC();
+    }
+    if (this.ctx.state === 'suspended' && !this.paused) this.ctx.resume();
+  },
+  cur() { return this.items[0] || null; },
+  trackTime() {
+    const it = this.cur(); if (!it) return 0;
+    return Math.min(Math.max(0, this.ctx.currentTime - it.t0), it.buf.duration);
+  },
+  trackDur() { const it = this.cur(); return it ? it.buf.duration : 0; },
+
+  cache: new Map(), // id -> Promise<AudioBuffer>, for the current and next track
+  decode(id) {
+    if (!this.cache.has(id)) {
+      const p = (async () => {
+        const url = await Player.link(id);
+        const r = await fetch(url); if (!r.ok) throw new Error(`download ${r.status}`);
+        return this.ctx.decodeAudioData(await r.arrayBuffer());
+      })();
+      p.catch(() => this.cache.delete(id));
+      this.cache.set(id, p);
+    }
+    return this.cache.get(id);
+  },
+  // Keep only the decoded tracks still needed, so long WAVs don't pile up in memory.
+  prune() { const keep = new Set(this.items.map((i) => i.id)); const n = Player.idAt(Player.pos + 1); if (n) keep.add(n); for (const k of this.cache.keys()) if (!keep.has(k)) this.cache.delete(k); },
+
+  async start(pos, at = 0, autoplay = true) {
+    this.unlock(); this.stop(true);
+    const gen = ++this.gen, id = Player.idAt(pos);
+    setStatus('Loading…');
+    let buf;
+    try { buf = await this.decode(id); } finally { if (gen === this.gen) setStatus(''); }
+    if (gen !== this.gen) throw new DOMException('superseded', 'AbortError');
+    at = Math.min(at, Math.max(0, buf.duration - 0.5));
+    this.paused = !autoplay;
+    if (this.ctx.state === 'suspended' && autoplay) await this.ctx.resume();
+    const when = this.ctx.currentTime + 0.05;
+    this.items = [this.schedule(pos, id, buf, when - at, at)];
+    if (!autoplay) await this.ctx.suspend();
+    this.tick(); this.timer = setInterval(() => this.tick(), 250);
+    this.setState();
+  },
+  schedule(pos, id, buf, t0, offset = 0) {
+    const src = this.ctx.createBufferSource(); src.buffer = buf; src.connect(this.ctx.destination);
+    src.start(Math.max(t0 + offset, this.ctx.currentTime), offset);
+    const it = { pos, id, buf, src, t0 };
+    src.onended = () => { if (this.items.includes(it) && it === this.items[this.items.length - 1]) this.finished(it); };
+    return it;
+  },
+  // Queue the next track to start exactly where the last scheduled one ends, once it's decoded.
+  async queueNext() {
+    const last = this.items[this.items.length - 1]; if (!last || this.items.length > 1 || this.queueing) return;
+    const pos = last.pos + 1, id = Player.idAt(pos); const t = id && Lib.tracks.get(id);
+    if (!t || !this.handles(t)) return;
+    this.queueing = true; const gen = this.gen;
+    try {
+      const buf = await this.decode(id);
+      if (gen !== this.gen || this.items[this.items.length - 1] !== last || Player.idAt(pos) !== id) return;
+      // If the download was too slow the start time is already past: start now, with a gap, rather than mid-track.
+      const t0 = Math.max(last.t0 + last.buf.duration, this.ctx.currentTime + 0.02);
+      this.items.push(this.schedule(pos, id, buf, t0));
+    } catch (e) { console.warn('seamless next', e); this.lastError = `next: ${e.name}: ${e.message}`; }
+    finally { this.queueing = false; }
+  },
+  // The last scheduled track played out: hand over to the Player (next track, or stop at the end of the queue).
+  finished(it) {
+    const pos = it.pos; this.stop(true); // keep a next track that's still downloading
+    Player.pos = pos;
+    if (pos < Player.order.length - 1) Player.next(); else { Player._resumeAt = 0; Player.saveState(); UI.updatePlayer(); }
+  },
+  tick() {
+    if (!this.ctx) return;
+    // Move on when the playhead crosses into the next scheduled track.
+    while (this.items.length > 1 && this.ctx.currentTime >= this.items[1].t0) {
+      this.items.shift(); Player.pos = this.items[0].pos; const t = Player.cur;
+      if (t) { Player.setMeta(t); Player.logHistory(t); }
+      Player.saveState(); UI.updatePlayer(); UI.markPlaying();
+    }
+    this.prune(); this.queueNext(); onTick();
+  },
+  setState() { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = this.paused ? 'paused' : 'playing'; UI.updatePlayer(); },
+  async pause() { if (!this.active || this.paused) return; this.paused = true; await this.ctx.suspend(); Player.saveState(); this.setState(); },
+  async resume() { if (!this.active || !this.paused) return; this.paused = false; await this.ctx.resume(); this.setState(); },
+  toggle() { return this.paused ? this.resume() : this.pause(); },
+  // Seeking within a decoded track is instant: start it again from the new offset.
+  seek(t) {
+    const it = this.cur(); if (!it) return;
+    const pos = it.pos, id = it.id, buf = it.buf; this.stop(true);
+    this.gen++; this.paused = this.ctx.state === 'suspended';
+    const when = this.ctx.currentTime + 0.03;
+    this.items = [this.schedule(pos, id, buf, when - t, t)];
+    this.timer = setInterval(() => this.tick(), 250); this.tick();
+  },
+  // Queue order changed (shuffle, "play next"): drop a scheduled next track that's no longer next.
+  reorder() {
+    const it = this.cur(); if (!it) return;
+    it.pos = Player.pos;
+    for (const x of this.items.splice(1)) { x.src.onended = null; try { x.src.stop(); } catch (e) { /* not started */ } }
+    this.queueNext();
+  },
+  stop(keepCache = false) {
+    clearInterval(this.timer); this.timer = null;
+    for (const it of this.items) { it.src.onended = null; try { it.src.stop(); } catch (e) { /* ignore */ } it.src.disconnect(); }
+    if (this.items.length) this.gen++;
+    this.items = [];
+    if (!keepCache) this.cache.clear();
+  },
+};
+
 const MSE = window.ManagedMediaSource || window.MediaSource;
 // GAP_BASE: the stream timeline starts at 1 s so trimming the first track never needs a negative timestampOffset.
 const GAP_AHEAD = 60, GAP_CHUNK = 512 * 1024, GAP_FIRST = 128 * 1024, GAP_BASE = 1;
@@ -775,25 +916,26 @@ audio.addEventListener('play', () => UI.updatePlayer());
 audio.addEventListener('pause', () => { UI.updatePlayer(); Player.saveState(); });
 audio.addEventListener('error', async () => {
   // Most often an expired temporary link: get a fresh one and continue where we were.
-  const t = Player.cur; if (!t || Player._failed) return;
+  const t = Player.cur; if (!t || Player._failed || Seamless.active || !audio.getAttribute('src')) return;
   Player._failed = true; Player.linkCache.delete(t.id);
   const at = Player.time || Player._startAt || 0;
   try { await Player.link(t.id); Player._failed = false; Player.load(at, true); } catch (e) { setStatus('Playback error'); }
 });
 let lastSave = 0;
-audio.addEventListener('timeupdate', () => {
-  Gapless.onTime();
+audio.addEventListener('timeupdate', () => { Gapless.onTime(); onTick(); });
+// Progress, periodic save and lock-screen position; called by <audio> timeupdate and by Seamless.
+function onTick() {
   UI.progress();
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); Player.saveState(); }
   const d = Player.duration;
   if ('mediaSession' in navigator && navigator.mediaSession.setPositionState && d) {
     try { navigator.mediaSession.setPositionState({ duration: d, position: Math.min(Player.time, d), playbackRate: 1 }); } catch (e) { /* ignore */ }
   }
-});
+}
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession;
   const h = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) { /* unsupported */ } };
-  h('play', () => Player.toggle()); h('pause', () => audio.pause());
+  h('play', () => Player.toggle()); h('pause', () => Player.pause());
   h('nexttrack', () => Player.next()); h('previoustrack', () => Player.prev());
   h('seekto', (d) => Player.seek(d.seekTime));
   h('seekbackward', null); h('seekforward', null); // show next/prev on the lock screen instead of ±10s
@@ -819,7 +961,7 @@ const UI = {
     const t = Player.cur; $('#mini').hidden = !t; if (!t) return;
     $('#mini-title').textContent = prettyName(t.n);
     $('#mini-sub').textContent = t.d.split('/').slice(-3, -1).join(' / ');
-    $('#mini-play').textContent = audio.paused ? '▶' : '⏸';
+    $('#mini-play').textContent = Player.paused ? '▶' : '⏸';
     if (sheetKind === 'player') renderPlayerSheet();
   },
 };
@@ -931,7 +1073,7 @@ async function renderSettings() {
     <textarea id="excl">${esc(CFG.exclude.join('\n'))}</textarea>
     <div class="actions" style="padding-left:0"><button class="btn" data-act="save-excl">Save and rescan</button></div>
     <div class="section" style="padding-left:0">Gapless playback (beta)</div>
-    ${Gapless.supported() ? `<p class="note">Plays consecutive MP3s with no gap between them, for live recordings split at segues. Other formats play as before. AirPlay is off while it's in use. Applies from the next track you start.</p>
+    ${Gapless.supported() ? `<p class="note">Plays consecutive tracks with no gap between them. WAV, AIFF and FLAC join sample-exactly, for bounces meant to run into each other; each is downloaded whole before it plays, so use Wi-Fi. MP3s join with a short gap on iPhone. AirPlay is off for MP3s while it's in use. Applies from the next track you start.</p>
     <div class="actions" style="padding-left:0"><button class="btn ${Gapless.on ? 'primary' : ''}" data-act="toggle-gapless">${Gapless.on ? 'On' : 'Off'}</button>${Gapless.on ? '<button class="btn" data-act="check-gapless">Check join</button>' : ''}</div>
     ${Gapless.on && Gapless.check ? `<p class="note">Last join check: ${esc(gaplessCheckText(Gapless.check).split('\n')[0])}${Gapless.check.version !== APP_VERSION ? ' That was on an older version; tap Check join again.' : ''} Details in Diagnostics.</p>` : ''}`
       : '<p class="note">Not available in this browser.</p>'}
@@ -958,6 +1100,9 @@ function diagnostics() {
       ...rest.map((l) => '  ' + l));
   } else lines.push('Join check: not run yet');
   if (Gapless.lastError) lines.push(`Player's last gapless error: ${Gapless.lastError}`);
+  const sc = Seamless.ctx;
+  lines.push(`Lossless gapless (WAV/AIFF/FLAC): ${!Gapless.on ? 'off' : sc ? `Web Audio ${sc.sampleRate} Hz, ${sc.state}` : 'Web Audio, not started yet'}${navigator.audioSession ? `, audio session ${navigator.audioSession.type}` : ''}`);
+  if (Seamless.lastError) lines.push(`  last error: ${Seamless.lastError}`);
   lines.push('', playbackSupport());
   return lines.join('\n');
 }
@@ -1012,8 +1157,8 @@ function renderPlayerSheet() {
     <input id="seek" type="range" min="0" step="1" value="0" max="0" aria-label="Position">
     <div class="times"><span id="t-cur"></span><span id="t-dur"></span></div>
     <div class="controls"><button class="icon skip" data-act="back15" aria-label="Back 15 seconds">−15</button><button class="icon" data-act="prev" aria-label="Previous">⏮</button>
-      <button class="icon big" data-act="toggle" aria-label="${audio.paused ? 'Play' : 'Pause'}">${audio.paused ? '▶' : '⏸'}</button><button class="icon" data-act="next" aria-label="Next">⏭</button><button class="icon skip" data-act="fwd30" aria-label="Forward 30 seconds">+30</button></div>
-    <div class="controls sub"><button class="toggle ${Player.shuffle ? 'on' : ''}" data-act="toggle-shuffle">Shuffle</button><span class="note">${Player.pos + 1} of ${Player.order.length}${Gapless.active ? ' · gapless' : ''}</span><button class="toggle" data-act="track-menu" data-id="${esc(t.id)}" aria-label="More">⋯</button></div></div>
+      <button class="icon big" data-act="toggle" aria-label="${Player.paused ? 'Play' : 'Pause'}">${Player.paused ? '▶' : '⏸'}</button><button class="icon" data-act="next" aria-label="Next">⏭</button><button class="icon skip" data-act="fwd30" aria-label="Forward 30 seconds">+30</button></div>
+    <div class="controls sub"><button class="toggle ${Player.shuffle ? 'on' : ''}" data-act="toggle-shuffle">Shuffle</button><span class="note">${Player.pos + 1} of ${Player.order.length}${Seamless.active ? ' · gapless (lossless)' : Gapless.active ? ' · gapless' : ''}</span><button class="toggle" data-act="track-menu" data-id="${esc(t.id)}" aria-label="More">⋯</button></div></div>
     <div class="section">Up next</div>` + upcoming.map(([i, x]) => trackRow(x).replace('class="row"', `class="row" data-q="${i}"`)).join('');
   const body = $('#sheet-body'); const st = body.scrollTop; body.innerHTML = html; body.scrollTop = st;
   const seek = $('#seek');
@@ -1051,6 +1196,7 @@ function editList(p) {
 
 // ---- event delegation
 document.addEventListener('click', async (e) => {
+  if (Gapless.on) Seamless.unlock();
   const el = e.target.closest('[data-act],[data-dir],[data-list],[data-tab],[data-tab-go]'); if (!el) return;
   const act = el.dataset.act;
   if (el.dataset.tab || el.dataset.tabGo) { tab = el.dataset.tab || el.dataset.tabGo; listView = null; document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab)); view.scrollTop = 0; return render(); }

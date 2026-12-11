@@ -33,6 +33,7 @@ icon-*.png
 | `Lists` | Playlists of Dropbox file ids, synced to `/Music/.baitbox/playlists.json`; per-playlist last-write-wins merge with tombstones |
 | `Player` | Queue/order/shuffle, prefetches the next track as a blob, Media Session lock-screen controls, resume state |
 | `Mp3` | MP3 frame/ID3/Xing/LAME parsing: audio start, duration, encoder delay/padding, seek table |
+| `Seamless` | Sample-exact gapless for WAV/AIFF/FLAC through Web Audio: decode whole tracks, schedule each at the previous one's end |
 | `Gapless` | MSE stream for back-to-back MP3s (beta setting); `checkGaplessJoin` measures the decoder delay per device |
 | `UI` / `render*` | Tab views, sheets, one delegated click handler keyed on `data-act` |
 
@@ -46,8 +47,9 @@ icon-*.png
 - **Exclude list** (`CFG.exclude`) skips Logic/Pro Tools stem folders; a user's edits persist in IndexedDB and override the defaults.
 - **iOS Safari is the target.** Locked-screen playback depends on `<audio>` plus Media Session; Web Audio can be suspended in the background. Check any playback change against that.
 - **Prefetch memory:** `PREFETCH_MAX` holds whole tracks in memory as blobs. Large FLAC sets on iPhone risk the page being killed.
-- **Gapless timeline:** while `Gapless.active`, `audio.currentTime` is the position on the whole stream; use
-  `Player.time` / `Player.duration` / `Player.seek` for the current track, never `audio.*` directly.
+- **Three playback paths:** plain `<audio>`, `Gapless` (MSE, `audio.currentTime` is the position on the whole
+  stream) and `Seamless` (Web Audio, `<audio>` is idle). Use `Player.time` / `duration` / `seek` / `paused` /
+  `pause()` for the current track, never `audio.*` directly.
 - **Service worker** is network-first, so deploys show up on the next launch; the `CACHE` name only matters for clearing old entries.
 
 ## Testing

@@ -5,10 +5,30 @@ Ideas and planned work for Bait Box. Move an item to "Done" with its commit when
 ## Planned
 
 ### Gapless playback
-Live recordings are often split into tracks at segues. Without gapless playback there is an audible gap because the
-next track only starts from the `<audio>` `ended` event (`Player.next`).
+Two uses: live recordings split into tracks at segues (MP3, a short gap is acceptable), and checking an album
+sequence of mix bounces where songs run into each other (WAV/AIFF/FLAC, must be sample-exact). Without gapless
+playback the next track only starts from the `<audio>` `ended` event (`Player.next`), which leaves an audible gap.
 
-**How it works (`Gapless` in app.js, MP3 only, beta switch in Settings).** One `<audio>` element is fed from a Media
+**Lossless (`Seamless` in app.js, WAV/AIFF/FLAC, same Settings switch).** These formats have no encoder delay or
+padding, so a join is exact if the next track starts on the sample where the previous one ends. Safari's MSE takes
+none of them, so they play through Web Audio: each track is downloaded whole and decoded (`decodeAudioData`), and the
+next is scheduled with `AudioBufferSourceNode.start(t0 + duration)`. Only the current and next decoded tracks are
+kept. Verified in Chrome: three WAVs cut mid-cycle from one tone join with no missing samples and no click; pause,
+seek, next/prev, a slow next download (starts late rather than failing) and handing over to an MP3 work.
+- [ ] On the iPhone: a playlist of bounces with the screen on; then with the screen locked (Web Audio may be
+      suspended in the background even with `navigator.audioSession.type = 'playback'`; lock-screen controls may not
+      show since no `<audio>` element is playing).
+- [ ] If locked-screen playback matters: route the Web Audio output into the `<audio>` element
+      (`MediaStreamAudioDestinationNode` → `audio.srcObject`), or convert to ALAC `.m4a` and stream it through MSE,
+      which iOS accepts (needs the fragmented-MP4 remux below).
+- [ ] Memory: decoded audio is 32-bit float, about 100 MB for a 5-minute stereo track. Very long files on an iPhone
+      could get the page killed; split or stream them if that happens.
+- [ ] Space-saving format: FLAC is lossless and decodes in Safari and Chrome. `afconvert -f flac -d flac in.wav`
+      converts a bounce on the Mac. AAC `.m4a` would need its priming trimmed.
+
+**MP3 (`Gapless` in app.js, beta).** Lower priority: a short gap is fine for live sets.
+
+**How the MP3 path works.** One `<audio>` element is fed from a Media
 Source (`ManagedMediaSource` on iOS, `MediaSource` elsewhere), so lock-screen playback and Media Session still work:
 - Each track is fetched in Range chunks and appended to one `SourceBuffer` in `sequence` mode; `timestampOffset`
   places it right after the previous one, and only ~60 s ahead is fetched.
@@ -20,8 +40,9 @@ Source (`ManagedMediaSource` on iOS, `MediaSource` elsewhere), so lock-screen pl
   `test/join-*.mp3` are joined in a separate `<audio>` element per method, recorded through Web Audio, and scored for
   silence and clicks. The best click-free result sets `Gapless.method` (`window`, `overlap` or `none`) and the
   decoder delay. Chrome: `window` with delay 0 is seamless; `overlap` clicks (~11 ms hole); `none` leaves ~31–38 ms.
-- **iOS Safari drops all MP3 data that crosses an append window** (buffered stays empty), so `window` can't work
-  there; without a window it buffers fine. Until the check finds something better, Safari uses `none`.
+- **iOS Safari keeps only whole MP3 frames at append-window edges.** A start window mid-frame leaves the buffer
+  empty; one on a frame boundary works; an end window cuts back to the last whole frame. Safari uses `none` (a gap of
+  ~30 ms). Web Audio can't record an MSE `<audio>` element on iOS, so the join check can't measure joins there.
 
 **Device support** (Playback support report). iOS Safari 27: MSE accepts MP3, AAC (MP4 and ADTS), ALAC in MP4 and
 Opus in WebM; not FLAC (raw or in MP4), WAV, AIFF or PCM. Plain `.m4a` files are not fragmented MP4, so MSE won't
@@ -31,11 +52,11 @@ take them as they are.
 - [x] Settings → Playback support report.
 - [x] MP3 gapless engine with fallback, join check, Settings switch. Verified in Chrome: CBR, VBR and ID3-tagged
       files join with no silence or click; fallback to a WAV, resume mid-track, far seek and "Play next" work.
-- [ ] On the iPhone: run the join check and read which method wins (overlap clean? start/end/frame-aligned window
-      probes non-empty?), then listen across real segues with the screen locked, including lock-screen controls and
-      track titles changing at the join.
-- [ ] If nothing is seamless on Safari: options are trimming whole MP3 frames at frame-aligned windows (if Safari
-      accepts those) plus overlap for the remainder, or decoding just the join with WebCodecs `AudioDecoder`.
+- [x] On the iPhone: join check run (results above).
+- [ ] Optional, to shrink the Safari gap to ~1 ms: cut at frame-aligned windows (dropping the first frame loses 47
+      samples of audio past LAME's 1,105-sample delay) and place the next track at the previous one's exact end. Needs
+      a listening test in Settings, since the phone can't record the join.
+- [ ] Listen across real segues with the screen locked, including lock-screen controls and titles changing.
 - [ ] `.m4a` (AAC/ALAC): remux to fragmented MP4 in the browser (moov → init segment, samples → fragments) and trim
       priming via the edit list / `iTunSMPB`.
 - [ ] AirPlay: `ManagedMediaSource` requires `disableRemotePlayback` unless an alternate plain-URL `<source>` is
