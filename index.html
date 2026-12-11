@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Bait Box">
+<meta name="theme-color" content="#111318">
+<title>Bait Box</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <button id="back" class="icon" aria-label="Back" hidden>‹</button>
+    <h1 id="title">Bait Box</h1>
+    <span id="status"></span>
+  </header>
+
+  <main id="view"></main>
+
+  <section id="mini" hidden>
+    <div id="mini-info">
+      <div id="mini-title"></div>
+      <div id="mini-sub"></div>
+    </div>
+    <button id="mini-prev" class="icon" aria-label="Previous">⏮</button>
+    <button id="mini-play" class="icon" aria-label="Play">▶</button>
+    <button id="mini-next" class="icon" aria-label="Next">⏭</button>
+    <div id="mini-progress"><div></div></div>
+  </section>
+
+  <nav id="tabs">
+    <button data-tab="browse" class="on">Folders</button>
+    <button data-tab="search">Search</button>
+    <button data-tab="playlists">Playlists</button>
+    <button data-tab="recent">Recent</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+</div>
+
+<div id="sheet" hidden>
+  <div id="sheet-body"></div>
+</div>
+
+<audio id="audio" preload="auto" playsinline></audio>
+<script src="app.js"></script>
+</body>
+</html>
