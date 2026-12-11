@@ -458,20 +458,30 @@ const Mp3 = {
 // player's own element is never routed through Web Audio, which iOS can suspend in the background), recorded, and
 // scored for silence and clicks at the join, once per candidate delay. It also reports what MSE buffered for a few
 // ways of appending, to diagnose browsers that reject the engine's method.
-const JOIN_DELAYS = [0, 529];
+// Probes only append (no playback) and report what was buffered. Runs are played and measured at the join; the best
+// clean run sets how the player joins tracks here (Gapless.method / decoderDelay). iOS Safari drops MP3 data that
+// crosses an append window, so 'overlap' trims by starting the next track early over the previous one's padding.
 const JOIN_PROBES = [
-  { name: 'base 0, trim, window', base: 0, trim: true, window: true },
-  { name: 'base 1, trim, window', base: 1, trim: true, window: true },
-  { name: 'base 1, trim', base: 1, trim: true, window: false },
-  { name: 'base 1', base: 1, trim: false, window: false },
-  { name: 'plain', base: 0, trim: false, window: false },
+  { name: 'trim + window', trim: true, window: 'both' },
+  { name: 'trim + start window', trim: true, window: 'start' },
+  { name: 'trim + end window', trim: true, window: 'end' },
+  { name: 'frame-aligned window', trim: true, window: 'frames' },
+  { name: 'trim, no window', trim: true },
+  { name: 'no trim, no window', trim: false },
 ];
+const JOIN_RUNS = [
+  { method: 'window', delay: 0 }, { method: 'window', delay: 529 },
+  { method: 'overlap', delay: 0 }, { method: 'overlap', delay: 529 },
+  { method: 'none', delay: 0 }, // no trimming: a short gap, but nothing for the browser to get wrong
+];
+const runOpts = (r) => (r.method === 'window' ? { trim: true, window: 'both', decoderDelay: r.delay }
+  : r.method === 'overlap' ? { trim: true, overlap: true, decoderDelay: r.delay } : { trim: false }); // 'none'
 // iOS only lets audio start inside the tap, so the AudioContext and the elements that will play are made and
 // unlocked synchronously in the click handler, before any await.
 function prepareJoinCheck() {
   const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return { error: 'no Web Audio' };
   const ctx = new AC(); ctx.resume().catch(() => {});
-  const els = JOIN_DELAYS.map(() => { const el = document.createElement('audio'); el.disableRemotePlayback = true; el.setAttribute('playsinline', ''); el.play().catch(() => {}); return el; });
+  const els = JOIN_RUNS.map(() => { const el = document.createElement('audio'); el.disableRemotePlayback = true; el.setAttribute('playsinline', ''); el.play().catch(() => {}); return el; });
   return { ctx, els };
 }
 async function runJoinCheck(prep) {
@@ -479,8 +489,7 @@ async function runJoinCheck(prep) {
   try { Gapless.check = await checkGaplessJoin(prep); }
   catch (err) { console.warn(err); Gapless.check = { delay: null, error: `${err.name}: ${err.message}`, at: Date.now() }; }
   Gapless.check.engineError = Gapless.lastError || null;
-  await DB.set('gaplessCheck', Gapless.check);
-  if (Gapless.check.delay != null) Gapless.decoderDelay = Gapless.check.delay;
+  await DB.set('gaplessCheck', Gapless.check); Gapless.applyCheck();
   setStatus(''); render();
 }
 async function checkGaplessJoin(prep) {
@@ -496,42 +505,50 @@ async function checkGaplessJoin(prep) {
       finally { if (st) closeStream(st); }
     }
     const results = [];
-    for (let k = 0; k < JOIN_DELAYS.length; k++) {
-      try { results.push({ delay: JOIN_DELAYS[k], ...(await joinOnce(prep.ctx, prep.els[k], files, JOIN_DELAYS[k])) }); }
-      catch (e) { results.push({ delay: JOIN_DELAYS[k], silenceMs: Infinity, clickRatio: Infinity, note: `${e.name}: ${e.message}` }); }
+    for (let k = 0; k < JOIN_RUNS.length; k++) {
+      const r = JOIN_RUNS[k];
+      try { results.push({ ...r, ...(await joinOnce(prep.ctx, prep.els[k], files, runOpts(r))) }); }
+      catch (e) { results.push({ ...r, silenceMs: Infinity, clickRatio: Infinity, note: `${e.name}: ${e.message}` }); }
     }
-    const ok = results.filter((r) => r.silenceMs < 1 && r.clickRatio < 1.6).sort((a, b) => a.silenceMs - b.silenceMs || a.clickRatio - b.clickRatio);
-    return { delay: ok.length ? ok[0].delay : null, results, probes, at: Date.now() };
+    // Prefer a seamless join; otherwise the shortest gap without a click.
+    const noClick = results.filter((r) => r.clickRatio < 1.6).sort((a, b) => a.silenceMs - b.silenceMs);
+    const best = noClick[0] || null, clean = !!best && best.silenceMs < 1;
+    return { method: best ? best.method : null, delay: best ? best.delay : null, clean, gapMs: best ? best.silenceMs : null, results, probes, at: Date.now() };
   } finally { prep.ctx.close(); }
 }
 const fmtRanges = (b) => [...Array(b.length)].map((_, i) => `${b.start(i).toFixed(3)}-${b.end(i).toFixed(3)}`).join(' ') || 'empty';
-// Append the test files to a fresh MSE stream on `el` the way `opts` says; the engine's own way is the default.
-async function joinStream(el, files, { base = GAP_BASE, trim = true, window = true, decoderDelay = 0 } = {}) {
+// Append the test files to a fresh MSE stream on `el`. `window`: which append-window edges trim the encoder
+// delay/padding ('both', 'start', 'end', or 'frames' = whole decoded frames, i.e. no real trim). `overlap`: start
+// each next track where the previous one's real audio ends, so its lead-in replaces the previous padding.
+async function joinStream(el, files, { trim = true, window = null, overlap = false, decoderDelay = 0 } = {}) {
   el.disableRemotePlayback = true;
   const ms = new MSE(); el.src = URL.createObjectURL(ms);
   await Promise.race([new Promise((r) => ms.addEventListener('sourceopen', r, { once: true })), sleep(3000).then(() => { throw new Error('sourceopen timed out'); })]);
   const sb = ms.addSourceBuffer('audio/mpeg'); try { sb.mode = 'sequence'; } catch (e) { /* keep the default */ }
-  const steps = []; let T = base, join = base;
+  const steps = []; let T = GAP_BASE, join = GAP_BASE;
   for (let k = 0; k < files.length; k++) {
     const bytes = files[k], info = Mp3.parse(bytes, Mp3.id3Size(bytes));
-    const dur = (info.frames * info.spf - info.delay - info.padding) / info.sr;
+    const dur = (info.frames * info.spf - info.delay - info.padding) / info.sr, full = (info.frames * info.spf) / info.sr;
+    const off = T - (trim ? (info.delay + decoderDelay) / info.sr : 0);
     if (k === 1) join = T;
-    if (window) { sb.appendWindowEnd = Infinity; sb.appendWindowStart = T; }
-    sb.timestampOffset = T - (trim ? (info.delay + decoderDelay) / info.sr : 0);
-    if (window) sb.appendWindowEnd = T + dur;
+    sb.appendWindowEnd = Infinity;
+    sb.appendWindowStart = window === 'both' || window === 'start' ? T : window === 'frames' ? off : 0;
+    sb.timestampOffset = off;
+    if (window === 'both' || window === 'end') sb.appendWindowEnd = T + dur;
+    else if (window === 'frames') sb.appendWindowEnd = off + full + 0.001;
     await new Promise((res, rej) => {
       sb.addEventListener('updateend', res, { once: true }); sb.addEventListener('error', () => rej(new Error('append error')), { once: true });
       sb.appendBuffer(bytes.subarray(info.start));
     });
     steps.push(fmtRanges(sb.buffered));
-    T = sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) : T + dur;
+    T = overlap ? T + dur : sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) : T + dur;
   }
   if (ms.readyState === 'open') ms.endOfStream();
   return { el, ms, sb, join, steps, mode: sb.mode, empty: !sb.buffered.length };
 }
 function closeStream(st) { st.el.pause(); URL.revokeObjectURL(st.el.src); st.el.removeAttribute('src'); }
-async function joinOnce(ctx, el, files, decoderDelay) {
-  const st = await joinStream(el, files, { decoderDelay });
+async function joinOnce(ctx, el, files, opts) {
+  const st = await joinStream(el, files, opts);
   if (st.empty) { closeStream(st); return { silenceMs: Infinity, clickRatio: Infinity, note: 'nothing buffered: ' + st.steps.join(' | ') }; }
   const src = ctx.createMediaElementSource(el), proc = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain();
   mute.gain.value = 0; src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
@@ -568,6 +585,15 @@ const Gapless = {
   on: false, // user setting (Settings → Gapless playback)
   decoderDelay: 0, // decoder delay still in the output, in samples; Chrome removes its own (0). Measured by the join check.
   check: null,      // last join-check result
+  // How encoder delay/padding is trimmed at a join, as chosen by the join check: 'window' (append window; seamless
+  // in Chrome), 'overlap' (start the next track over the previous one's padding), or 'none' (no trimming: a gap of a
+  // few tens of ms, but safe everywhere; iOS Safari drops MP3 data that crosses an append window).
+  method: 'window',
+  applyCheck() {
+    const c = this.check;
+    if (c && c.method) { this.method = c.method; this.decoderDelay = c.delay || 0; }
+    else this.method = window.ManagedMediaSource ? 'none' : 'window';
+  },
   ms: null, sb: null, url: null, ctl: null,
   segs: [], cur: 0, // tracks on the timeline: {pos, id, at, start, end?, info?, next?, done?}
   T: 0,             // timeline position where the next track will start
@@ -705,9 +731,10 @@ const Gapless = {
       // Place the track on the timeline. Mid-track starts (resume, far seeks) use the estimated time, untrimmed.
       const mid = s.at > 0, d = s.info.dur;
       await this.idle(); if (ms !== this.ms) return;
-      this.sb.appendWindowEnd = Infinity; this.sb.appendWindowStart = s.start;
-      this.sb.timestampOffset = mid ? s.start + s.at : s.start - s.trim;
-      if (!mid && s.trim && d) this.sb.appendWindowEnd = s.start + d;
+      const win = this.method === 'window', lead = this.method === 'none' ? 0 : s.trim;
+      this.sb.appendWindowEnd = Infinity; this.sb.appendWindowStart = win ? s.start : 0;
+      this.sb.timestampOffset = mid ? s.start + s.at : s.start - lead;
+      if (win && !mid && s.trim && d) this.sb.appendWindowEnd = s.start + d;
     }
     await this.trimBehind();
     await this.op((sb) => sb.appendBuffer(bytes));
@@ -716,7 +743,12 @@ const Gapless = {
       if (this._ready && s === this.segs[0]) { audio.currentTime = s.start + s.at; this._ready(); this._ready = null; this._fail = null; }
     }
     s.next = to + 1;
-    if (s.next >= s.info.end) { s.done = true; s.end = this.T = this.bufEnd(); }
+    if (s.next >= s.info.end) {
+      s.done = true;
+      // Overlap: the next track starts where this one's real audio ends and covers the padding after it.
+      const exact = this.method === 'overlap' && !s.at && s.trim && s.info.dur;
+      s.end = this.T = exact ? s.start + s.info.dur : this.bufEnd();
+    }
   },
   // Drop audio well behind the playhead so the buffer stays small (Chrome caps audio SourceBuffers at ~12 MB).
   async trimBehind() {
@@ -933,8 +965,10 @@ function playbackSupport() {
 
 function gaplessCheckText(c) {
   const out = [c.error ? `Join check failed: ${c.error}`
-    : c.delay != null ? `Join check passed: seamless with decoder delay ${c.delay}.` : 'Join check: no setting gave a clean join; using the default.'];
-  if (c.results) out.push('(join is at about 600 ms into each recording)', ...c.results.map((r) => `  delay ${String(r.delay).padEnd(4)} silence ${r.silenceMs} ms @${r.silenceAt}, click ${r.clickRatio}× @${r.clickAt}${r.note ? '  (' + r.note + ')' : ''}`));
+    : c.method && c.clean !== false ? `Join check passed: seamless using ${c.method}, decoder delay ${c.delay}.`
+    : c.method ? `Join check: nothing was seamless; using ${c.method} (gap about ${c.gapMs} ms, no click).`
+    : 'Join check: no method played cleanly; gapless uses the default.'];
+  if (c.results) out.push('Measured at the join (about 600 ms into each recording):', ...c.results.map((r) => `  ${(r.method + (r.method === 'none' ? '' : ' ' + r.delay)).padEnd(12)} ${r.note ? r.note : `silence ${r.silenceMs} ms @${r.silenceAt}, click ${r.clickRatio}× @${r.clickAt}`}`));
   if (c.probes) out.push('Buffered after each file, per append method:', ...c.probes.map((p) => `  ${p.name.padEnd(21)} ${p.error || `[${p.mode}] ${p.steps.join(' | ')}`}`));
   if (c.engineError) out.push(`Player's last gapless error: ${c.engineError}`);
   return out.join('\n');
@@ -1071,8 +1105,7 @@ $('#mini-info').onclick = () => { sheetKind = 'player'; $('#sheet').hidden = fal
 (async function boot() {
   const ex = await DB.get('exclude'); if (ex) CFG.exclude = ex;
   Gapless.on = !!(await DB.get('gapless'));
-  Gapless.check = (await DB.get('gaplessCheck')) || null;
-  if (Gapless.check && Gapless.check.delay != null) Gapless.decoderDelay = Gapless.check.delay;
+  Gapless.check = (await DB.get('gaplessCheck')) || null; Gapless.applyCheck();
   await Auth.init();
   await Auth.finishIfReturning();
   await Lists.load();

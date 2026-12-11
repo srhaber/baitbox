@@ -16,9 +16,12 @@ Source (`ManagedMediaSource` on iOS, `MediaSource` elsewhere), so lock-screen pl
 - Track changes follow the playhead crossing a boundary (`Gapless.onTime`), not the `ended` event.
 - Only the next track in queue order joins the stream, and only if it's also an MP3; otherwise the stream ends and
   `Player.next` continues on the plain path. Any failure before playback falls back to the plain path too.
-- Whether the browser's decoder already removed its own 529-sample delay varies (Chrome does), so a **join check**
-  measures it on each device when gapless is switched on: two halves of `test/join-*.mp3` are joined in a separate
-  `<audio>` element, recorded through Web Audio, and scored for silence and clicks.
+- Browsers differ, so a **join check** runs on each device when gapless is switched on: two halves of
+  `test/join-*.mp3` are joined in a separate `<audio>` element per method, recorded through Web Audio, and scored for
+  silence and clicks. The best click-free result sets `Gapless.method` (`window`, `overlap` or `none`) and the
+  decoder delay. Chrome: `window` with delay 0 is seamless; `overlap` clicks (~11 ms hole); `none` leaves ~31–38 ms.
+- **iOS Safari drops all MP3 data that crosses an append window** (buffered stays empty), so `window` can't work
+  there; without a window it buffers fine. Until the check finds something better, Safari uses `none`.
 
 **Device support** (Playback support report). iOS Safari 27: MSE accepts MP3, AAC (MP4 and ADTS), ALAC in MP4 and
 Opus in WebM; not FLAC (raw or in MP4), WAV, AIFF or PCM. Plain `.m4a` files are not fragmented MP4, so MSE won't
@@ -28,8 +31,11 @@ take them as they are.
 - [x] Settings → Playback support report.
 - [x] MP3 gapless engine with fallback, join check, Settings switch. Verified in Chrome: CBR, VBR and ID3-tagged
       files join with no silence or click; fallback to a WAV, resume mid-track, far seek and "Play next" work.
-- [ ] On the iPhone: run the join check (it tells us Safari's decoder delay), then listen across real segues with
-      the screen locked, including lock-screen controls and track titles changing at the join.
+- [ ] On the iPhone: run the join check and read which method wins (overlap clean? start/end/frame-aligned window
+      probes non-empty?), then listen across real segues with the screen locked, including lock-screen controls and
+      track titles changing at the join.
+- [ ] If nothing is seamless on Safari: options are trimming whole MP3 frames at frame-aligned windows (if Safari
+      accepts those) plus overlap for the remainder, or decoding just the join with WebCodecs `AudioDecoder`.
 - [ ] `.m4a` (AAC/ALAC): remux to fragmented MP4 in the browser (moov → init segment, samples → fragments) and trim
       priming via the edit list / `iTunSMPB`.
 - [ ] AirPlay: `ManagedMediaSource` requires `disableRemotePlayback` unless an alternate plain-URL `<source>` is
