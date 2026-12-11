@@ -545,9 +545,37 @@ async function renderSettings() {
     <p class="note">Audio inside folders with these names is not listed (recording-project stems and the like). One per line. Changes apply on the next full rescan.</p>
     <textarea id="excl">${esc(CFG.exclude.join('\n'))}</textarea>
     <div class="actions" style="padding-left:0"><button class="btn" data-act="save-excl">Save and rescan</button></div>
+    <div class="section" style="padding-left:0">Playback support</div>
+    <p class="note">What this browser can do, to plan gapless playback. Open on each device and use Copy to share.</p>
+    <pre id="support">${esc(playbackSupport())}</pre>
+    <div class="actions" style="padding-left:0"><button class="btn" data-act="copy-support">Copy</button></div>
     <div class="section" style="padding-left:0">About</div>
     <p class="note">Playlists sync to <code>${esc(CFG.stateFile)}</code> in your Dropbox. Songs are streamed from Dropbox; the next song is downloaded ahead of time for a quick switch.</p>
   </div>`;
+}
+
+// Report for planning gapless playback: which formats <audio> and Media Source Extensions accept here,
+// and which file types the library actually holds.
+function playbackSupport() {
+  const MS = window.ManagedMediaSource || window.MediaSource;
+  const msName = window.ManagedMediaSource ? 'ManagedMediaSource' : window.MediaSource ? 'MediaSource' : 'none';
+  const types = [['MP3', 'audio/mpeg'], ['AAC in MP4', 'audio/mp4; codecs="mp4a.40.2"'], ['AAC (ADTS)', 'audio/aac'],
+    ['ALAC in MP4', 'audio/mp4; codecs="alac"'], ['FLAC in MP4', 'audio/mp4; codecs="flac"'], ['FLAC', 'audio/flac'],
+    ['Opus in MP4', 'audio/mp4; codecs="opus"'], ['Opus in WebM', 'audio/webm; codecs="opus"'],
+    ['PCM in MP4', 'audio/mp4; codecs="lpcm"'], ['WAV', 'audio/wav'], ['AIFF', 'audio/aiff']];
+  const yn = (b) => (b ? 'yes' : '-');
+  const lines = [navigator.userAgent, '', `Media Source API: ${msName}`,
+    `Audio Session API: ${yn('audioSession' in navigator)}   Web Audio: ${yn(window.AudioContext || window.webkitAudioContext)}   WebCodecs AudioDecoder: ${yn(window.AudioDecoder)}`,
+    '', 'format        <audio>     MSE'];
+  for (const [name, type] of types) {
+    let mse = false; try { mse = !!(MS && MS.isTypeSupported(type)); } catch (e) { /* unsupported */ }
+    lines.push(`${name.padEnd(14)}${(audio.canPlayType(type) || '-').padEnd(12)}${yn(mse)}`);
+  }
+  const byExt = new Map(); let bytes = 0;
+  for (const t of Lib.tracks.values()) { const e = ext(t.n); const c = byExt.get(e) || { n: 0, s: 0 }; c.n++; c.s += t.s; bytes += t.s; byExt.set(e, c); }
+  lines.push('', `Library: ${Lib.tracks.size.toLocaleString()} songs, ${fmtSize(bytes)}`);
+  [...byExt.entries()].sort((a, b) => b[1].n - a[1].n).forEach(([e, c]) => lines.push(`  .${e.padEnd(6)}${String(c.n).padStart(7)}  ${fmtSize(c.s)}`));
+  return lines.join('\n');
 }
 
 // ---- sheets (track menu, add to playlist, full player)
@@ -653,6 +681,12 @@ document.addEventListener('click', async (e) => {
     case 'sync': await Lib.sync(); await Lists.pull(); return render();
     case 'rescan': if (confirm('Rescan all of Dropbox? This takes a few minutes.')) { await DB.del('cursor'); Lib.sync({ full: true }).then(render); render(); } return;
     case 'signout': if (confirm('Sign out of Dropbox on this device?')) { await Auth.signOut(); render(); } return;
+    case 'copy-support': {
+      const txt = $('#support').textContent;
+      try { await navigator.clipboard.writeText(txt); setStatus('Copied'); }
+      catch (err) { getSelection().selectAllChildren($('#support')); setStatus('Selected; copy it'); }
+      setTimeout(() => setStatus(''), 2500); return;
+    }
     case 'save-key': { const k = $('#appkey').value.trim(); if (!k) return; await DB.set('appKey', k); return Auth.start(); }
     case 'save-excl': { CFG.exclude = $('#excl').value.split('\n').map((s) => s.trim()).filter(Boolean); await DB.set('exclude', CFG.exclude); await DB.del('cursor'); Lib.sync({ full: true }).then(render); render(); return; }
   }

@@ -7,11 +7,29 @@ Ideas and planned work for Bait Box. Move an item to "Done" with its commit when
 ### Gapless playback
 Live recordings are often split into tracks at segues; today there is an audible gap between tracks because the
 next track is only started from the `<audio>` `ended` event (`Player.next`).
-- Likely route: Media Source Extensions (`ManagedMediaSource` on iOS 17.1+), appending the next track's data to the
-  same buffer before the current one ends.
-- Must keep working with the iPhone screen locked; Web Audio can be suspended in the background, so treat it as a
-  fallback at most.
-- Mixed formats (e.g. MP3 then FLAC) and encoder padding (MP3/AAC priming samples) affect whether the join is truly seamless.
+
+**Design (proposed).** Keep one `<audio>` element so lock-screen playback and Media Session keep working, but feed
+it from a Media Source (`ManagedMediaSource` on iOS 17.1+, `MediaSource` on the Mac) instead of a URL:
+- Fetch each track in Range chunks from its temporary link and append to a single `SourceBuffer`; set
+  `timestampOffset` to the end of the previous track so the next one continues on the same timeline.
+- Trim encoder padding with `appendWindowStart`/`appendWindowEnd`: MP3 delay/padding from the LAME/Xing header,
+  AAC from `iTunSMPB` or the MP4 edit list. Without this, MP3/AAC joins click or leave a few ms of silence.
+- Formats MSE won't take directly get rewrapped in the browser: raw FLAC → fragmented MP4 (`fLaC` sample entry, same
+  audio frames, no decoding). WAV/AIFF are rare enough to keep on today's non-gapless path.
+- Track changes become time markers on one stream: the UI, Media Session metadata, history and resume follow the
+  playhead crossing a boundary rather than the `ended` event.
+- Gapless only where it matters: the next track in queue order (not after skips or in shuffle) and the same format
+  family; anything else falls back to today's path.
+- This also gives chunked buffering (see the cellular item): only a bounded amount ahead is fetched.
+- Web Audio is not the route: decoding whole tracks costs hundreds of MB for a 20-minute jam, and iOS can suspend it
+  with the screen locked.
+
+**Steps.**
+- [x] Settings → Playback support: reports what `<audio>` and MSE accept on this device, plus library formats.
+- [ ] Run it on the iPhone (home-screen app) and the Mac; record results here.
+- [ ] Prototype: two consecutive tracks of the main library format joined through MSE, checked by ear on the
+      iPhone with the screen locked.
+- [ ] Build it into `Player` with the fallback path; then FLAC rewrapping if the library needs it.
 
 ### Transport controls
 Full player has −15 / prev / play-pause / next / +30 and a large seek slider that seeks on release. Remaining:
