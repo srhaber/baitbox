@@ -1,0 +1,3 @@
+# Personal Claude instructions (kept out of this public repo)
+.claude/rules/personal/
+.claude/settings.local.json
