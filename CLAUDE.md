@@ -30,7 +30,8 @@ icon-*.png
 | `Auth` | Dropbox OAuth PKCE, offline refresh token; the PKCE verifier lives in localStorage too because iOS home-screen apps can lose sessionStorage |
 | `Dbx` | `rpc`, `download`, `upload`, `link` (temporary links, valid ~4h) |
 | `Lib` | Recursive `list_folder` scan plus cursor-based incremental sync; builds the folder tree |
-| `Lists` | Playlists of Dropbox file ids, synced to `/Music/.baitbox/playlists.json`; per-playlist last-write-wins merge with tombstones |
+| `Lists` | Playlists of Dropbox file ids, synced to `/Music/.baitbox/playlists.json`; per-playlist three-way merge against the last synced copy (`base`), tombstones for deletes |
+| `Saved` | Songs stored on the device (Cache API `baitbox-audio`, index in `kv`): offline downloads and a size-capped recently played cache |
 | `Player` | Queue/order/shuffle, prefetches the next track as a blob, Media Session lock-screen controls, resume state |
 | `Mp3` | MP3 frame/ID3/Xing/LAME parsing: audio start, duration, encoder delay/padding, seek table |
 | `Seamless` | Sample-exact gapless for WAV/AIFF/FLAC through Web Audio: decode whole tracks, schedule each at the previous one's end |
@@ -51,6 +52,8 @@ icon-*.png
   stream) and `Seamless` (Web Audio, `<audio>` is idle). Use `Player.time` / `duration` / `seek` / `paused` /
   `pause()` for the current track, never `audio.*` directly.
 - **Service worker** is network-first, so deploys show up on the next launch; the `CACHE` name only matters for clearing old entries.
+  It deletes every cache not listed in `KEEP`, so a new cache name must be added there.
+- **Saved songs come first:** every playback path asks `Saved.blob(id)` before making a Dropbox link. Keep that in any new path, or offline play breaks.
 
 ## Testing
 

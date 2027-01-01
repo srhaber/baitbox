@@ -66,8 +66,6 @@ take them as they are.
 Full player has −15 / prev / play-pause / next / +30 and a large seek slider that seeks on release. Remaining:
 - [ ] Decide whether the lock screen shows ±seek or previous/next. `setActionHandler('seekbackward'|'seekforward', null)`
       currently forces previous/next; iOS shows one pair or the other, not both.
-- [ ] Optional: scrub or tap-to-seek on the mini player's progress bar.
-- [ ] Optional: keyboard shortcuts on the Mac (space, arrows).
 
 ### Resume where I left off
 Queue, track and position are saved every 5s, on pause, on seek and when the app goes to the background, and
@@ -86,23 +84,21 @@ spends data on tracks that get skipped, competes with the current stream, and ca
 - [ ] Safari has no Network Information API, so the app can't tell cellular from Wi-Fi. Options: measure throughput
       and adapt, and/or a "Save data" setting.
 
-### Caching audio on the device
-Nothing is cached between plays today: every play fetches from Dropbox again, and nothing plays without a connection.
-- [ ] Keep recently played and queued tracks in local storage (Cache API or OPFS) with a size cap and least-recently-used eviction.
-- [ ] "Download for offline" on a folder or playlist, ideally done on Wi-Fi so it plays on cellular or with no signal.
-- [ ] Key the cache by Dropbox file id + `rev`/`content_hash`, so moved files stay cached and edited files are refetched.
-- [ ] iOS can evict web storage for home-screen apps under pressure; request `navigator.storage.persist()` and show cache size in Settings.
-- [ ] Cached tracks should feed the same playback path as streamed ones (and the gapless/MSE buffer), not a separate player.
-
-## Smaller
-
-- [ ] Sign-in feedback: after tapping "Sign in with Dropbox" the button disappears and nothing shows that anything is
-      happening until the scan starts. Show "Signing in…" on tap and while the token is exchanged on return, then go
-      straight to the scanning message.
-- [ ] `CFG` comment mentions a `config.js` that does not exist.
-- [ ] Playlists merge last-write-wins per playlist, so simultaneous edits on two devices drop one side.
+### Songs saved on the device (`Saved` in app.js)
+Shipped: see Done. Remaining:
+- [ ] On the iPhone: download a folder, switch to airplane mode, close and reopen the app, and play it, screen on and locked.
+- [ ] A streamed song on the plain `<audio>` path (the first one started, with gapless off or an `.m4a`) is not saved,
+      because the page never sees its bytes. Prefetched, gapless and downloaded songs are.
 
 ## Done
 
 - −15 / +30 buttons, larger seek slider, save position when the app is backgrounded, show the restored position
   before playing; fixed saving time 0 for a restored-but-not-yet-played track.
+- Songs saved on the device: "Download" on folders, playlists and songs for offline play, plus recently played songs up
+  to a limit set in Settings (least recently used dropped first). Keyed by file id and `content_hash`. All three
+  playback paths read from it.
+- Playlist edits made on two devices at once are merged (three-way, against the last synced copy). A failed read no
+  longer leads to overwriting the other device's edits, and edits made offline are sent at the next sync.
+- Mini player: drag or tap the progress bar to seek. Keyboard: space, ←/→ (−15/+30), shift+←/→ (previous/next).
+- Sign-in shows "Signing in…" on tap and on return, then goes straight to the scanning message.
+- Removed the reference to a `config.js` that never existed.
