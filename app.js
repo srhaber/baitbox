@@ -3,19 +3,19 @@
 
 // Bump with every change to the app (YYYY.MM.DD-n). Shown in Settings → About and at the top of Diagnostics, so a
 // pasted report says which code produced it.
-const APP_VERSION = '2026.12.11-2';
+const APP_VERSION = '2026.12.31-1';
 
 // ---------------------------------------------------------------- config
-// The Dropbox "App key" is public by design with PKCE (there is no secret). Set it in config.js
-// or in Settings on first launch.
-const CFG = Object.assign({
+// The Dropbox "App key" is public by design with PKCE (there is no secret). Set it here; if it's empty,
+// Settings asks for one on first launch.
+const CFG = {
   appKey: 'dpabhf3r4bzxcug',
   // Where playlists are synced in Dropbox (a small JSON file).
   stateFile: '/Music/.baitbox/playlists.json',
   // Folder path segments to skip while indexing (case-insensitive). Logic/Pro Tools stems etc.
   exclude: ['audio files', 'freeze files', '.logicx', '.band', 'samples',
             'apple loops', 'raw tracks', 'stems', '.baitbox'],
-}, window.BAITBOX_CONFIG || {});
+};
 
 const AUDIO_EXT = ['mp3', 'm4a', 'aac', 'flac', 'wav', 'aif', 'aiff', 'ogg', 'oga', 'opus', 'alac', 'mp4a', 'caf'];
 const PREFETCH_MAX = 120 * 1024 * 1024; // bytes: download the next track fully if smaller than this
@@ -85,9 +85,11 @@ const Auth = {
     const saved = JSON.parse(sessionStorage.getItem('pkce') || localStorage.getItem('pkce') || 'null');
     history.replaceState(null, '', REDIRECT);
     if (!saved || saved.state !== p.get('state')) { alertMsg('Sign-in did not match. Please try again.'); return false; }
-    const r = await fetch('https://api.dropboxapi.com/oauth2/token', { method: 'POST', body: new URLSearchParams({
+    let r;
+    try { r = await fetch('https://api.dropboxapi.com/oauth2/token', { method: 'POST', body: new URLSearchParams({
       code: p.get('code'), grant_type: 'authorization_code', code_verifier: saved.verifier,
-      client_id: await this.appKey(), redirect_uri: REDIRECT }) });
+      client_id: await this.appKey(), redirect_uri: REDIRECT }) }); }
+    catch (e) { alertMsg('Could not reach Dropbox to finish signing in. Please try again.'); return false; }
     sessionStorage.removeItem('pkce'); localStorage.removeItem('pkce');
     if (!r.ok) { alertMsg('Dropbox sign-in failed: ' + (await r.text())); return false; }
     const j = await r.json();
@@ -172,7 +174,7 @@ const Lib = {
       } else if (e['.tag'] === 'file') {
         const keep = this.isAudio(e) && !this.excluded(e.path_lower);
         if (keep) {
-          const t = { id: e.id, p: e.path_lower, d: e.path_display, n: e.name, s: e.size, m: e.server_modified };
+          const t = { id: e.id, p: e.path_lower, d: e.path_display, n: e.name, s: e.size, m: e.server_modified, h: e.content_hash };
           this.tracks.set(t.id, t); put.push(t);
         } else if (this.tracks.has(e.id)) { this.tracks.delete(e.id); del.push(e.id); }
       }
@@ -237,6 +239,7 @@ const Lib = {
         }
       }
       await DB.set('lastSync', Date.now());
+      await Saved.prune();
       this.rebuild();
       setStatus(changed ? `${changed} change${changed === 1 ? '' : 's'}` : '');
       setTimeout(() => setStatus(''), 4000);
@@ -250,30 +253,180 @@ const Lib = {
 // ---------------------------------------------------------------- playlists (synced to a JSON file in Dropbox)
 const Lists = {
   data: { playlists: [] }, // {id, name, items:[trackId], updated, deleted?}
-  async load() { this.data = (await DB.get('playlists')) || { playlists: [] }; },
+  async load() {
+    this.data = (await DB.get('playlists')) || { playlists: [] };
+    this.base = new Map(((await DB.get('playlistsBase')) || []).map((p) => [p.id, p]));
+  },
   live() { return this.data.playlists.filter((p) => !p.deleted).sort((a, b) => natSort(a.name, b.name)); },
   get(id) { return this.data.playlists.find((p) => p.id === id); },
   async save(p) { p.updated = Date.now(); await DB.set('playlists', this.data); this.push(); },
   async create(name) { const p = { id: uid(), name, items: [], updated: Date.now() }; this.data.playlists.push(p); await this.save(p); return p; },
   async add(p, ids) { p.items.push(...ids); await this.save(p); },
   async remove(p) { p.deleted = true; p.items = []; await this.save(p); },
+  // Three-way merge per playlist against the last version both sides shared (`base`), so edits made on two devices
+  // at once are all kept. Without a base, or when one side deleted the playlist, the later edit wins.
+  base: new Map(), // id -> playlist as last seen in Dropbox
   merge(remote) {
     const byId = new Map(this.data.playlists.map((p) => [p.id, p]));
-    for (const r of (remote && remote.playlists) || []) { const l = byId.get(r.id); if (!l || r.updated > l.updated) byId.set(r.id, r); }
+    for (const r of (remote && remote.playlists) || []) {
+      const l = byId.get(r.id), b = this.base.get(r.id);
+      if (!l) { byId.set(r.id, r); continue; }
+      if (l.updated === r.updated) continue;
+      const [late, early] = r.updated > l.updated ? [r, l] : [l, r];
+      const bothEdited = b && l.updated !== b.updated && r.updated !== b.updated;
+      if (!bothEdited || l.deleted || r.deleted || b.deleted) { byId.set(r.id, late); continue; }
+      byId.set(r.id, { ...late, name: late.name !== b.name ? late.name : early.name,
+        items: mergeItems(b.items, late.items, early.items), updated: late.updated + 1 });
+    }
     this.data.playlists = [...byId.values()];
   },
+  async setBase(playlists) { this.base = new Map(playlists.map((p) => [p.id, structuredClone(p)])); await DB.set('playlistsBase', [...this.base.values()]); },
+  // Returns true if this device has edits that Dropbox doesn't. Throws if Dropbox can't be read.
+  async fetchMerge() {
+    const txt = await Dbx.download(CFG.stateFile); if (!txt) return false;
+    const remote = JSON.parse(txt); this.merge(remote);
+    await DB.set('playlists', this.data); await this.setBase(remote.playlists || []);
+    return this.data.playlists.some((p) => { const b = this.base.get(p.id); return !b || b.updated !== p.updated; });
+  },
   async pull() {
-    try { const txt = await Dbx.download(CFG.stateFile); if (txt) { this.merge(JSON.parse(txt)); await DB.set('playlists', this.data); } }
+    try { if (await this.fetchMerge()) this.push(); } // merged or made offline: send it back
     catch (e) { console.warn('playlist pull', e); }
   },
   push() {
     clearTimeout(this._t);
     this._t = setTimeout(async () => {
-      try { await this.pull(); await Dbx.upload(CFG.stateFile, JSON.stringify(this.data, null, 1)); }
-      catch (e) { console.warn('playlist push', e); setStatus('Playlist sync failed'); }
+      try {
+        await this.fetchMerge(); // if this fails, don't upload: that would overwrite another device's edits
+        const txt = JSON.stringify(this.data, null, 1);
+        await Dbx.upload(CFG.stateFile, txt); await this.setBase(JSON.parse(txt).playlists);
+      } catch (e) { console.warn('playlist push', e); setStatus('Playlist sync failed'); }
     }, 1500);
   },
 };
+// Apply to `main` the songs that `other` added or removed since `base`, keeping main's order. Songs can repeat, so
+// this works on counts; the same change made on both sides counts once.
+function mergeItems(base, main, other) {
+  const count = (a) => a.reduce((m, x) => m.set(x, (m.get(x) || 0) + 1), new Map());
+  const B = count(base), M = count(main), O = count(other), out = main.slice();
+  for (const id of new Set([...base, ...main, ...other])) {
+    const b = B.get(id) || 0, dm = (M.get(id) || 0) - b, d = (O.get(id) || 0) - b;
+    let n = dm * d > 0 ? (Math.abs(d) > Math.abs(dm) ? d - dm : 0) : d; // change still to make in `out`
+    for (; n < 0; n++) { const k = out.lastIndexOf(id); if (k < 0) break; out.splice(k, 1); }
+    M.set(id, n); // copies to add
+  }
+  other.forEach((id, k) => { // put each added song after the song it follows on the other device
+    const left = M.get(id); // of repeated songs, the last copies count as the added ones
+    if (left < 1 || left < other.slice(k).filter((x) => x === id).length) return;
+    M.set(id, left - 1);
+    const at = k ? out.lastIndexOf(other[k - 1]) : -1;
+    if (k && at < 0) out.push(id); else out.splice(at + 1, 0, id);
+  });
+  return out;
+}
+
+// ---------------------------------------------------------------- songs saved on the device
+// Whole files in the Cache API, keyed by Dropbox file id. Two kinds: songs the user downloaded (`keep`, never evicted
+// here) and recently played ones, which are dropped least recently used first once they pass `max`.
+const SAVED_CACHE = 'baitbox-audio'; // sw.js must not delete this one
+const SAVED_SIZES = [[0, 'Off'], [500e6, '500 MB'], [1e9, '1 GB'], [2e9, '2 GB'], [5e9, '5 GB']];
+const Saved = {
+  index: new Map(), // id -> {h, m, s, at, keep}
+  max: 1e9, ok: 'caches' in window, job: null, lastError: null,
+  key: (id) => REDIRECT + '__audio/' + encodeURIComponent(id),
+  async load() {
+    const max = await DB.get('savedMax'); if (max != null) this.max = max;
+    if (!this.ok) return;
+    try {
+      this.index = new Map((await DB.get('saved')) || []);
+      // Files without an index entry (app closed mid-save) and entries whose file iOS has cleared.
+      const c = await caches.open(SAVED_CACHE), have = new Set((await c.keys()).map((r) => r.url));
+      for (const id of [...this.index.keys()]) if (!have.delete(this.key(id))) this.index.delete(id);
+      for (const url of have) await c.delete(url);
+    } catch (e) { console.warn('saved songs', e); this.ok = false; }
+  },
+  flush() { return DB.set('saved', [...this.index]); },
+  // True if the saved copy is of the file's current contents (moves and renames don't matter).
+  has(t) { const e = t && this.index.get(t.id); return !!e && (e.h && t.h ? e.h === t.h : e.m === t.m && e.s === t.s); },
+  kept(t) { return this.has(t) && !!this.index.get(t.id).keep; },
+  usage() { let n = 0, s = 0, keepN = 0, keepS = 0; for (const e of this.index.values()) { n++; s += e.s; if (e.keep) { keepN++; keepS += e.s; } } return { n, s, keepN, keepS }; },
+  async blob(id) {
+    const t = Lib.tracks.get(id); if (!this.has(t)) return null;
+    try {
+      const r = await (await caches.open(SAVED_CACHE)).match(this.key(id));
+      if (!r) { this.index.delete(id); await this.flush(); return null; }
+      this.index.get(id).at = Date.now(); this.flush();
+      const b = await r.blob(); return b.type ? b : b.slice(0, b.size, mimeFor(t.n));
+    } catch (e) { console.warn('saved song', e); return null; }
+  },
+  async write(t, body, keep) {
+    const c = await caches.open(SAVED_CACHE);
+    await c.put(this.key(t.id), new Response(body, { headers: { 'Content-Type': mimeFor(t.n) } }));
+    const old = this.index.get(t.id);
+    this.index.set(t.id, { h: t.h, m: t.m, s: t.s, at: Date.now(), keep: keep || !!(old && old.keep) });
+    await this.evict();
+  },
+  // Keep a song the player has just downloaded anyway. Never throws: playback doesn't depend on it.
+  async remember(id, blob) {
+    const t = Lib.tracks.get(id), old = this.index.get(id);
+    if (!this.ok || !t || this.has(t) || blob.size !== t.s || (!(old && old.keep) && t.s > this.max)) return;
+    try { await this.write(t, blob, false); } catch (e) { this.lastError = `${e.name}: ${e.message}`; console.warn('save song', e); }
+  },
+  async evict() {
+    const c = await caches.open(SAVED_CACHE), u = this.usage(); let size = u.s - u.keepS;
+    for (const [id, e] of [...this.index].filter(([, x]) => !x.keep).sort((a, b) => a[1].at - b[1].at)) {
+      if (size <= this.max) break;
+      size -= e.s; this.index.delete(id); await c.delete(this.key(id));
+    }
+    await this.flush();
+  },
+  async remove(ids) {
+    const c = await caches.open(SAVED_CACHE);
+    for (const id of ids) if (this.index.delete(id)) await c.delete(this.key(id));
+    await this.flush();
+  },
+  // Forget songs that are no longer in the library. Only call after a complete sync.
+  async prune() { const gone = [...this.index.keys()].filter((id) => !Lib.tracks.has(id)); if (gone.length) await this.remove(gone); },
+  // Download songs for offline use, one at a time. Songs already saved are only marked to be kept.
+  async download(ids) {
+    if (this.job) return;
+    const job = this.job = { ctl: new AbortController() };
+    const todo = [...new Set(ids)].map((id) => Lib.tracks.get(id)).filter((t) => t && !this.kept(t));
+    let done = 0, failed = 0, stop = '';
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    if (tab === 'browse' || tab === 'playlists') render();
+    for (const t of todo) {
+      if (job.ctl.signal.aborted) break;
+      setStatus(`Downloading ${done + failed + 1} of ${todo.length}…`);
+      try {
+        if (this.has(t)) { this.index.get(t.id).keep = true; await this.flush(); }
+        else {
+          const get = async () => fetch(await Player.link(t.id), { signal: job.ctl.signal });
+          let r = await get(); if (!r.ok) { Player.linkCache.delete(t.id); r = await get(); }
+          if (!r.ok) throw new Error(`download ${r.status}`);
+          await this.write(t, r.body, true); // streamed to disk, so big files don't sit in memory
+        }
+        done++;
+      } catch (e) {
+        if (job.ctl.signal.aborted) break;
+        this.lastError = `${e.name}: ${e.message}`; console.warn('download', t.n, e); failed++;
+        if (e.name === 'QuotaExceededError') { stop = 'This device is out of space for songs.'; break; }
+        if (!navigator.onLine) { stop = 'The connection dropped.'; break; }
+      }
+    }
+    const stopped = job.ctl.signal.aborted; this.job = null;
+    setStatus(stopped ? 'Download stopped' : failed ? '' : 'Downloaded'); setTimeout(() => { if (!this.job) setStatus(''); }, 2500);
+    if (failed && !stopped) alertMsg(`${stop || 'Some songs could not be downloaded.'} ${done} of ${todo.length} downloaded. Tap Download again to get the rest.`);
+    if (tab === 'browse' || tab === 'playlists') render();
+  },
+};
+// Checked on every render, so it stops at the first song that isn't saved rather than listing the whole folder.
+const folderKept = (node) => node.files.every((t) => Saved.kept(t)) && [...node.dirs.values()].every(folderKept);
+function downloadButton(any, allKept) {
+  if (!Saved.ok || !any) return '';
+  if (Saved.job) return '<button class="btn" data-act="stop-download">Stop download</button>';
+  return allKept ? '<button class="btn on" data-act="remove-offline">✓ Offline</button>'
+    : '<button class="btn" data-act="download">Download</button>';
+}
 
 // ---------------------------------------------------------------- player
 const audio = $('#audio');
@@ -343,7 +496,8 @@ const Player = {
     }
     Gapless.stop();
     let src;
-    if (this.pre && this.pre.id === t.id) { src = this.pre.blob ? URL.createObjectURL(this.pre.blob) : this.pre.url; this.pre.used = true; }
+    if (this.pre && this.pre.id === t.id && this._badCopy !== t.id && (this.pre.blob || this.pre.url)) { src = this.pre.blob ? URL.createObjectURL(this.pre.blob) : this.pre.url; this.pre.used = true; }
+    if (!src && this._badCopy !== t.id) { const b = await Saved.blob(t.id); if (this.cur !== t) return; if (b) src = URL.createObjectURL(b); }
     try { src = src || await this.link(t.id); }
     catch (e) { console.error(e); setStatus('Could not open ' + t.n); return this.skipBroken(); }
     if (this._objUrl && this._objUrl !== src) URL.revokeObjectURL(this._objUrl);
@@ -377,10 +531,11 @@ const Player = {
     this.dropPre();
     const t = Lib.tracks.get(id); const pre = { id, controller: new AbortController() }; this.pre = pre;
     try {
+      pre.blob = this._badCopy !== id && await Saved.blob(id); if (pre.blob) return;
       pre.url = await this.link(id);
       if (t.s <= PREFETCH_MAX) {
         const r = await fetch(pre.url, { signal: pre.controller.signal });
-        if (r.ok) pre.blob = new Blob([await r.blob()], { type: mimeFor(t.n) });
+        if (r.ok) { pre.blob = new Blob([await r.blob()], { type: mimeFor(t.n) }); Saved.remember(id, pre.blob); }
       }
     } catch (e) { if (e.name !== 'AbortError') console.warn('prefetch', e); }
   },
@@ -629,9 +784,12 @@ const Seamless = {
   decode(id) {
     if (!this.cache.has(id)) {
       const p = (async () => {
-        const url = await Player.link(id);
-        const r = await fetch(url); if (!r.ok) throw new Error(`download ${r.status}`);
-        return this.ctx.decodeAudioData(await r.arrayBuffer());
+        let blob = await Saved.blob(id);
+        if (!blob) {
+          const r = await fetch(await Player.link(id)); if (!r.ok) throw new Error(`download ${r.status}`);
+          blob = await r.blob(); Saved.remember(id, blob);
+        }
+        return this.ctx.decodeAudioData(await blob.arrayBuffer());
       })();
       p.catch(() => this.cache.delete(id));
       this.cache.set(id, p);
@@ -846,6 +1004,11 @@ const Gapless = {
     const s = { pos, id: t.id, at: 0, start: this.T }; this.segs.push(s); return s;
   },
   async get(s, from, to) {
+    if (s.blob === undefined) s.blob = await Saved.blob(s.id);
+    if (s.blob) {
+      try { return new Uint8Array(await s.blob.slice(from, to + 1).arrayBuffer()); }
+      catch (e) { s.blob = null; } // copy removed or unreadable: stream it
+    }
     for (let i = 0; ; i++) {
       const r = await fetch(await Player.link(s.id), { headers: { Range: `bytes=${from}-${to}` }, signal: this.ctl.signal });
       if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
@@ -872,6 +1035,7 @@ const Gapless = {
     const to = Math.min(s.info.end, s.next + (s === this.segs[0] && s.first ? GAP_FIRST : GAP_CHUNK)) - 1;
     let bytes = await this.get(s, s.next, to);
     if (ms !== this.ms || !this.segs.includes(s)) return;
+    if (!s.blob && !s.at && t.s <= PREFETCH_MAX) (s.parts = s.parts || []).push(new Blob([bytes])); // to save the song once complete
     if (s.align) { const k = Mp3.sync(bytes); if (k > 0) bytes = bytes.subarray(k); s.align = false; }
     if (s.first) {
       // Place the track on the timeline. Mid-track starts (resume, far seeks) use the estimated time, untrimmed.
@@ -890,11 +1054,17 @@ const Gapless = {
     }
     s.next = to + 1;
     if (s.next >= s.info.end) {
-      s.done = true;
+      s.done = true; this.remember(s);
       // Overlap: the next track starts where this one's real audio ends and covers the padding after it.
       const exact = this.method === 'overlap' && !s.at && s.trim && s.info.dur;
       s.end = this.T = exact ? s.start + s.info.dur : this.bufEnd();
     }
+  },
+  // A track streamed from its start has been downloaded in full, apart from the tags before the audio: save it.
+  async remember(s) {
+    const parts = s.parts; s.parts = null; if (!parts) return;
+    try { const head = s.info.start ? [await this.get(s, 0, s.info.start - 1)] : []; await Saved.remember(s.id, new Blob([...head, ...parts])); }
+    catch (e) { /* stopped or offline: not saved */ }
   },
   // Drop audio well behind the playhead so the buffer stays small (Chrome caps audio SourceBuffers at ~12 MB).
   async trimBehind() {
@@ -918,6 +1088,7 @@ audio.addEventListener('error', async () => {
   // Most often an expired temporary link: get a fresh one and continue where we were.
   const t = Player.cur; if (!t || Player._failed || Seamless.active || !audio.getAttribute('src')) return;
   Player._failed = true; Player.linkCache.delete(t.id);
+  if (audio.src.startsWith('blob:') && !Gapless.active) Player._badCopy = t.id; // don't retry an unplayable saved copy
   const at = Player.time || Player._startAt || 0;
   try { await Player.link(t.id); Player._failed = false; Player.load(at, true); } catch (e) { setStatus('Playback error'); }
 });
@@ -942,6 +1113,7 @@ if ('mediaSession' in navigator) {
 }
 
 // ---------------------------------------------------------------- UI
+let miniDrag = null; // mini player scrub target in seconds, while dragging
 let tab = 'browse', browsePath = '', searchQ = '', listView = null;
 const view = $('#view');
 function setStatus(s) { $('#status').textContent = s; }
@@ -952,7 +1124,7 @@ const UI = {
   markPlaying() { const id = Player.cur && Player.cur.id; view.querySelectorAll('.row[data-id]').forEach((r) => r.classList.toggle('playing', r.dataset.id === id)); },
   progress() {
     const t = Player.time, d = Player.duration;
-    $('#mini-progress div').style.width = (d ? (t / d) * 100 : 0).toFixed(2) + '%';
+    if (miniDrag == null) $('#mini-progress div').style.width = (d ? (t / d) * 100 : 0).toFixed(2) + '%';
     const r = document.querySelector('#seek'); if (r && !r._drag) { r.max = d; r.value = t; seekFill(r); }
     const a = document.querySelector('#t-cur'); if (a && !(r && r._drag)) a.textContent = fmtTime(t);
     const b = document.querySelector('#t-dur'); if (b) b.textContent = d ? fmtTime(d) : '–:––';
@@ -960,14 +1132,14 @@ const UI = {
   updatePlayer() {
     const t = Player.cur; $('#mini').hidden = !t; if (!t) return;
     $('#mini-title').textContent = prettyName(t.n);
-    $('#mini-sub').textContent = t.d.split('/').slice(-3, -1).join(' / ');
+    if (miniDrag == null) $('#mini-sub').textContent = t.d.split('/').slice(-3, -1).join(' / ');
     $('#mini-play').textContent = Player.paused ? '▶' : '⏸';
     if (sheetKind === 'player') renderPlayerSheet();
   },
 };
 
 function trackRow(t, extra = '') {
-  return `<div class="row" data-id="${esc(t.id)}"><span class="kind">♪</span><div class="main" data-act="play">
+  return `<div class="row" data-id="${esc(t.id)}"><span class="kind"${Saved.kept(t) ? ' title="Saved offline">✓' : '>♪'}</span><div class="main" data-act="play">
     <div class="name">${esc(prettyName(t.n))}</div><div class="sub">${extra || esc(t.d.split('/').slice(1, -1).join(' / '))}</div></div>
     <button class="more" data-act="track-menu" aria-label="More">⋯</button></div>`;
 }
@@ -988,7 +1160,16 @@ async function renderWelcome() {
   view.innerHTML = `<div class="pad"><p>Plays the music stored anywhere in your Dropbox.</p>
     ${key ? '<button class="btn primary" id="signin">Sign in with Dropbox</button>'
           : '<p class="note">First, paste your Dropbox App key in Settings.</p><button class="btn primary" data-tab-go="settings">Open Settings</button>'}</div>`;
-  const b = $('#signin'); if (b) b.onclick = () => Auth.start();
+  const b = $('#signin'); if (b) b.onclick = () => {
+    b.disabled = true; b.textContent = 'Signing in…';
+    Auth.start().catch((e) => { console.error(e); render(); alertMsg('Could not start sign-in: ' + e.message); });
+  };
+}
+// Coming back from Dropbox with the Back button can restore this page with the button still disabled.
+window.addEventListener('pageshow', (e) => { if (e.persisted && !Auth.signedIn) render(); });
+function renderSigningIn() {
+  $('#title').textContent = 'Bait Box';
+  view.innerHTML = '<div class="pad note" role="status">Signing in…</div>';
 }
 
 let currentFolderIds = [];
@@ -1000,7 +1181,7 @@ function renderBrowse() {
   if (!Lib.tracks.size) { view.innerHTML = `<div class="pad note">${Lib.scanning ? 'Scanning your Dropbox for music. The first scan takes a few minutes; songs appear when it finishes.' : 'No music found yet. Pull Settings → Rescan.'}</div>`; return; }
   const dirs = Lib.sortedDirs(node), files = Lib.sortedFiles(node);
   currentFolderIds = files.map((t) => t.id);
-  let h = `<div class="actions"><button class="btn primary" data-act="play-folder">▶ Play</button><button class="btn" data-act="shuffle-folder">Shuffle</button><button class="btn" data-act="add-folder">+ Playlist</button><span class="note" style="align-self:center">${node.count.toLocaleString()} song${node.count === 1 ? "" : "s"}</span></div>`;
+  let h = `<div class="actions"><button class="btn primary" data-act="play-folder">▶ Play</button><button class="btn" data-act="shuffle-folder">Shuffle</button><button class="btn" data-act="add-folder">+ Playlist</button>${downloadButton(node.count, folderKept(node))}<span class="note" style="align-self:center">${node.count.toLocaleString()} song${node.count === 1 ? "" : "s"}</span></div>`;
   h += dirs.map((d) => `<div class="row" data-dir="${esc(d.path)}"><span class="kind">▸</span><div class="main"><div class="name">${esc(d.name)}</div><div class="sub">${d.count.toLocaleString()} song${d.count === 1 ? '' : 's'}</div></div></div>`).join('');
   h += files.map((t) => trackRow(t, fmtSize(t.s))).join('');
   view.innerHTML = h; UI.markPlaying();
@@ -1046,7 +1227,7 @@ function renderPlaylist(id) {
   const p = Lists.get(id); if (!p || p.deleted) { listView = null; return renderPlaylists(); }
   $('#title').textContent = p.name; $('#back').hidden = false;
   const missing = p.items.filter((i) => !Lib.tracks.has(i)).length;
-  view.innerHTML = `<div class="actions"><button class="btn primary" data-act="play-list">▶ Play</button><button class="btn" data-act="shuffle-list">Shuffle</button><button class="btn" data-act="edit-list">Edit</button></div>`
+  view.innerHTML = `<div class="actions"><button class="btn primary" data-act="play-list">▶ Play</button><button class="btn" data-act="shuffle-list">Shuffle</button><button class="btn" data-act="edit-list">Edit</button>${downloadButton(p.items.length > missing, p.items.every((i) => !Lib.tracks.has(i) || Saved.kept(Lib.tracks.get(i))))}</div>`
     + (missing ? `<div class="pad note">${missing} song${missing === 1 ? ' is' : 's are'} no longer in Dropbox (or not indexed yet).</div>` : '')
     + p.items.map((i, k) => { const t = Lib.tracks.get(i); return t ? trackRow(t).replace('class="row"', `class="row" data-k="${k}"`) : ''; }).join('');
   UI.markPlaying();
@@ -1072,6 +1253,12 @@ async function renderSettings() {
     <p class="note">Audio inside folders with these names is not listed (recording-project stems and the like). One per line. Changes apply on the next full rescan.</p>
     <textarea id="excl">${esc(CFG.exclude.join('\n'))}</textarea>
     <div class="actions" style="padding-left:0"><button class="btn" data-act="save-excl">Save and rescan</button></div>
+    <div class="section" style="padding-left:0">Songs on this device</div>
+    ${Saved.ok ? `<p class="note">${savedText()} Downloaded songs stay until you remove them. Recently played songs are kept up to the limit below, then the oldest are dropped. iOS can clear both if the device runs low on space.</p>
+    <label class="note" for="saved-max">Keep recently played songs, up to</label>
+    <select id="saved-max">${SAVED_SIZES.map(([n, l]) => `<option value="${n}"${n === Saved.max ? ' selected' : ''}>${l}</option>`).join('')}</select>
+    <div class="actions" style="padding-left:0"><button class="btn danger" data-act="clear-saved">Remove all from this device</button></div>`
+      : '<p class="note">Not available in this browser.</p>'}
     <div class="section" style="padding-left:0">Gapless playback (beta)</div>
     ${Gapless.supported() ? `<p class="note">Plays consecutive tracks with no gap between them. WAV, AIFF and FLAC join sample-exactly, for bounces meant to run into each other; each is downloaded whole before it plays, so use Wi-Fi. MP3s join with a short gap on iPhone. AirPlay is off for MP3s while it's in use. Applies from the next track you start.</p>
     <div class="actions" style="padding-left:0"><button class="btn ${Gapless.on ? 'primary' : ''}" data-act="toggle-gapless">${Gapless.on ? 'On' : 'Off'}</button>${Gapless.on ? '<button class="btn" data-act="check-gapless">Check join</button>' : ''}</div>
@@ -1084,6 +1271,11 @@ async function renderSettings() {
     <div class="section" style="padding-left:0">About</div>
     <p class="note">Bait Box ${esc(APP_VERSION)}. Playlists sync to <code>${esc(CFG.stateFile)}</code> in your Dropbox. Songs are streamed from Dropbox; the next song is downloaded ahead of time for a quick switch.</p>
   </div>`;
+}
+
+function savedText() {
+  const u = Saved.usage();
+  return `${u.keepN} downloaded (${fmtSize(u.keepS)}), ${u.n - u.keepN} recently played (${fmtSize(u.s - u.keepS)}).`;
 }
 
 // Everything worth pasting back when testing on a device: version, gapless state and last join check, support report.
@@ -1103,6 +1295,8 @@ function diagnostics() {
   const sc = Seamless.ctx;
   lines.push(`Lossless gapless (WAV/AIFF/FLAC): ${!Gapless.on ? 'off' : sc ? `Web Audio ${sc.sampleRate} Hz, ${sc.state}` : 'Web Audio, not started yet'}${navigator.audioSession ? `, audio session ${navigator.audioSession.type}` : ''}`);
   if (Seamless.lastError) lines.push(`  last error: ${Seamless.lastError}`);
+  lines.push(`Songs on this device: ${Saved.ok ? `${savedText()} Limit ${fmtSize(Saved.max)}` : 'not available'}`);
+  if (Saved.lastError) lines.push(`  last error: ${Saved.lastError}`);
   lines.push('', playbackSupport());
   return lines.join('\n');
 }
@@ -1175,6 +1369,7 @@ function trackMenu(id) {
   openSheet(`<div class="sheet-title"><span>${esc(prettyName(t.n))}</span><button class="btn" data-close>Close</button></div>
     <div class="row" data-act="play-next" data-id="${esc(id)}"><div class="main">Play next</div></div>
     <div class="row" data-act="go-folder" data-id="${esc(id)}"><div class="main">Go to folder</div><div class="sub">${esc(t.d.split('/').slice(1, -1).join(' / '))}</div></div>
+    ${Saved.ok && !Saved.job ? `<div class="row" data-act="${Saved.kept(t) ? 'remove-offline' : 'download'}" data-id="${esc(id)}"><div class="main">${Saved.kept(t) ? 'Remove offline copy' : 'Download for offline'}</div><div class="sub">${fmtSize(t.s)}</div></div>` : ''}
     <div class="section">Add to playlist</div>
     <div class="row" data-act="new-list-with" data-ids="${esc(id)}"><div class="main">+ New playlist…</div></div>
     ${ls.map((p) => `<div class="row" data-act="add-to" data-list="${esc(p.id)}" data-ids="${esc(id)}"><div class="main">${esc(p.name)}</div></div>`).join('')}`);
@@ -1219,6 +1414,16 @@ document.addEventListener('click', async (e) => {
     case 'play-folder': case 'shuffle-folder': { const n = Lib.node(browsePath); return Player.play(Lib.deep(n).map((t) => t.id), null, { shuffle: act === 'shuffle-folder', label: n.name }); }
     case 'add-folder': { const n = Lib.node(browsePath); return addMenu(Lib.deep(n).map((t) => t.id), n.name); }
     case 'play-list': case 'shuffle-list': { const p = Lists.get(listView); return Player.play(p.items, null, { shuffle: act === 'shuffle-list', label: p.name }); }
+    case 'download': case 'remove-offline': {
+      const ids = id ? [id] : tab === 'playlists' ? Lists.get(listView).items : Lib.deep(Lib.node(browsePath)).map((t) => t.id);
+      if (id) closeSheet();
+      if (act === 'remove-offline') { if (id || confirm(`Remove the offline copies of ${new Set(ids).size} songs? They stay in Dropbox.`)) { await Saved.remove(ids); render(); } return; }
+      const need = [...new Set(ids)].map((i) => Lib.tracks.get(i)).filter((t) => t && !Saved.has(t));
+      if (!id && need.length && !confirm(`Download ${need.length} song${need.length === 1 ? '' : 's'} (${fmtSize(need.reduce((n, t) => n + t.s, 0))}) to this device?`)) return;
+      return Saved.download(ids);
+    }
+    case 'stop-download': if (Saved.job) Saved.job.ctl.abort(); return;
+    case 'clear-saved': if (confirm('Remove every downloaded and recently played song from this device? They stay in Dropbox.')) { if (Saved.job) Saved.job.ctl.abort(); await Saved.remove([...Saved.index.keys()]); render(); } return;
     case 'edit-list': return editList(Lists.get(listView));
     case 'new-list': { const n = prompt('Playlist name'); if (n) { await Lists.create(n.trim()); render(); } return; }
     case 'new-list-with': { const n = prompt('Playlist name'); if (!n) return; const p = await Lists.create(n.trim()); await Lists.add(p, el.dataset.pending ? pendingIds : [el.dataset.ids]); closeSheet(); setStatus('Added to ' + p.name); render(); return; }
@@ -1270,22 +1475,53 @@ $('#mini-next').onclick = () => Player.next();
 $('#mini-prev').onclick = () => Player.prev();
 $('#mini-info').onclick = () => { sheetKind = 'player'; $('#sheet').hidden = false; renderPlayerSheet(); };
 
+document.addEventListener('change', async (e) => {
+  if (e.target.id !== 'saved-max') return;
+  Saved.max = +e.target.value; await DB.set('savedMax', Saved.max); await Saved.evict(); render();
+});
+
+// ---- scrubbing on the mini player's progress bar: drag or tap, seeks on release
+(function miniScrub() {
+  const bar = $('#mini-progress');
+  const at = (e) => { const b = bar.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - b.left) / b.width)) * Player.duration; };
+  const show = (t) => { miniDrag = t; bar.firstElementChild.style.width = (t / Player.duration) * 100 + '%'; $('#mini-sub').textContent = `${fmtTime(t)} / ${fmtTime(Player.duration)}`; };
+  const end = () => { miniDrag = null; bar.classList.remove('drag-on'); UI.updatePlayer(); UI.progress(); };
+  bar.addEventListener('pointerdown', (e) => { if (!Player.duration || !e.isPrimary || e.button) return; bar.setPointerCapture(e.pointerId); bar.classList.add('drag-on'); show(at(e)); });
+  bar.addEventListener('pointermove', (e) => { if (miniDrag != null) show(at(e)); });
+  bar.addEventListener('pointerup', () => { if (miniDrag == null) return; const t = miniDrag; end(); Player.seek(t); });
+  bar.addEventListener('pointercancel', () => { if (miniDrag != null) end(); });
+})();
+
+// ---- keyboard (Mac): space plays/pauses, arrows skip, shift+arrows change track
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey || !Player.cur || e.target.closest('textarea, select, input:not([type=range])')) return;
+  const f = { ' ': () => !e.repeat && Player.toggle(),
+    ArrowLeft: () => (e.shiftKey ? Player.prev() : Player.skipBy(-15)),
+    ArrowRight: () => (e.shiftKey ? Player.next() : Player.skipBy(30)) }[e.key];
+  if (!f) return;
+  e.preventDefault(); if (Gapless.on) Seamless.unlock(); f(); // space on a focused button must not click it too
+});
+document.addEventListener('keyup', (e) => { if (e.key === ' ' && Player.cur && e.target.closest('button')) e.preventDefault(); });
+
 // ---------------------------------------------------------------- boot
 (async function boot() {
   const ex = await DB.get('exclude'); if (ex) CFG.exclude = ex;
   Gapless.on = !!(await DB.get('gapless'));
   Gapless.check = (await DB.get('gaplessCheck')) || null; Gapless.applyCheck();
   await Auth.init();
+  if (new URLSearchParams(location.search).get('code')) renderSigningIn();
   await Auth.finishIfReturning();
   await Lists.load();
   await Lib.load();
+  await Saved.load();
   await Player.restore();
-  render();
   if (Auth.signedIn) {
-    Lists.pull().then(() => { if (tab === 'playlists') render(); });
-    await Lib.sync();
+    const sync = Lib.sync(); // sets Lib.scanning, so a first launch shows the scanning message right away
     render();
+    Lists.pull().then(() => { if (tab === 'playlists') render(); });
+    await sync;
   }
+  render();
   // Check Dropbox for moved/new files whenever the app comes back to the foreground, and every 10 minutes.
   // Going to the background is the last reliable moment before iOS may kill the app: save the position then.
   document.addEventListener('visibilitychange', () => { if (document.hidden) Player.saveState(); else { Lib.sync(); Lists.pull(); } });

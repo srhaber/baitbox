@@ -5,6 +5,7 @@ it signs in with Dropbox OAuth (PKCE) and streams with Dropbox temporary links.
 
 - Scans all of Dropbox for audio once, then follows changes with the Dropbox cursor, so moved files are picked up.
 - Browse by Dropbox folders, search, playlists (in order or shuffled), recently played, resume position.
+- Download folders, playlists or songs to play them offline.
 - Downloads the next song ahead of time for a near-instant switch. Lock-screen controls via the Media Session API.
 - Playlists sync to `/Music/.baitbox/playlists.json` and reference Dropbox file IDs, so they survive moves.
 

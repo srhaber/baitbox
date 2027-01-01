@@ -30,6 +30,8 @@ textarea { font: 13px/1.4 ui-monospace, Menlo, monospace; color: var(--text); ba
 .actions { display: flex; gap: 8px; padding: 12px 14px; flex-wrap: wrap; }
 .btn { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 7px 14px; font-size: 14px; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.on { color: var(--accent); border-color: var(--accent); }
+.btn:disabled { opacity: .6; }
 .btn.danger { color: var(--danger); }
 .pad { padding: 14px; }
 .note { color: var(--dim); font-size: 14px; }
@@ -40,8 +42,12 @@ textarea { font: 13px/1.4 ui-monospace, Menlo, monospace; color: var(--text); ba
 #mini-info { flex: 1; min-width: 0; cursor: pointer; }
 #mini-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; font-size: 15px; }
 #mini-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--dim); }
-#mini-progress { position: absolute; left: 0; right: 0; top: 0; height: 2px; background: var(--line); }
-#mini-progress div { height: 100%; width: 0; background: var(--accent); }
+/* A 2px bar in a taller strip, so a thumb can grab it. */
+#mini-progress { position: absolute; left: 0; right: 0; top: -8px; height: 18px; padding-top: 8px; cursor: pointer; touch-action: none;
+  background: linear-gradient(var(--line), var(--line)) 0 8px / 100% 2px no-repeat; }
+#mini-progress div { height: 2px; width: 0; background: var(--accent); }
+#mini-progress.drag-on { background-size: 100% 6px; }
+#mini-progress.drag-on div { height: 6px; }
 #tabs { display: flex; border-top: 1px solid var(--line); padding-bottom: var(--safe-b); background: var(--bg); }
 #tabs button { flex: 1; padding: 10px 0 12px; font-size: 12px; color: var(--dim); }
 #tabs button.on { color: var(--accent); }
