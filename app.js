@@ -3,7 +3,7 @@
 
 // Bump with every change to the app (YYYY.MM.DD-n). Shown in Settings → About and at the top of Diagnostics, so a
 // pasted report says which code produced it.
-const APP_VERSION = '2026.12.31-1';
+const APP_VERSION = '2026.12.31-2';
 
 // ---------------------------------------------------------------- config
 // The Dropbox "App key" is public by design with PKCE (there is no secret). Set it here; if it's empty,
@@ -1439,7 +1439,7 @@ document.addEventListener('click', async (e) => {
     case 'play-next': {
       if (!Player.cur) { closeSheet(); return Player.play([id], id, { label: 'Queue' }); }
       Player.queue.push(id); Player.order.splice(Player.pos + 1, 0, Player.queue.length - 1);
-      Gapless.reorder(); Player.dropPre(); Player.prefetch(); Player.saveState(); closeSheet(); setStatus('Playing next'); setTimeout(() => setStatus(''), 2000); return;
+      Gapless.reorder(); Seamless.reorder(); Player.dropPre(); Player.prefetch(); Player.saveState(); closeSheet(); setStatus('Playing next'); setTimeout(() => setStatus(''), 2000); return;
     }
     case 'go-folder': { const t = Lib.tracks.get(id); browsePath = t.d.slice(0, t.d.lastIndexOf('/')); tab = 'browse'; closeSheet(); document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === 'browse')); return render(); }
     case 'toggle': return Player.toggle();
