@@ -74,15 +74,17 @@ restored on launch with the saved position and duration shown before playing. Re
       temporary link has expired.
 
 ### Streaming and buffering on cellular
-Today the current track streams (the `<audio>` element fetches byte ranges as it plays), but `Player.prefetch`
-downloads the *whole* next track (up to `PREFETCH_MAX`, 120 MB) as soon as the current one starts. On cellular that
-spends data on tracks that get skipped, competes with the current stream, and can hold two large tracks in memory.
+The current track streams (the `<audio>` element fetches byte ranges as it plays), but the *whole* next track (up to
+`PREFETCH_MAX`, 120 MB, on the plain path; any size on the lossless path) downloads as soon as the current one starts.
+Settings → Save data (`Net` in app.js, off by default) delays that until near the end of the current track, by a margin
+based on the size and the measured download speed.
+- [ ] On the iPhone with Save data on: the next track is ready in time with the screen locked, on Wi-Fi and cellular.
 - [ ] Fetch ahead in chunks (HTTP Range requests on the temporary link) and only keep a bounded amount buffered:
       enough of the current track to survive a weak signal, plus the opening of the next track for a clean switch.
 - [x] Gapless (MP3) already streams this way: Range chunks, ~60 s ahead, and it follows `ManagedMediaSource`'s
       `streaming` flag. Extend the same approach to the plain path.
-- [ ] Safari has no Network Information API, so the app can't tell cellular from Wi-Fi. Options: measure throughput
-      and adapt, and/or a "Save data" setting.
+- [x] Safari has no Network Information API, so the app can't tell cellular from Wi-Fi: "Save data" setting, with the
+      margin adapted to measured throughput.
 
 ### Songs saved on the device (`Saved` in app.js)
 Shipped: see Done. Remaining:

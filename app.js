@@ -3,7 +3,7 @@
 
 // Bump with every change to the app (YYYY.MM.DD-n). Shown in Settings → About and at the top of Diagnostics, so a
 // pasted report says which code produced it.
-const APP_VERSION = '2026.12.31-2';
+const APP_VERSION = '2026.12.31-3';
 
 // ---------------------------------------------------------------- config
 // The Dropbox "App key" is public by design with PKCE (there is no secret). Set it here; if it's empty,
@@ -428,6 +428,21 @@ function downloadButton(any, allKept) {
     : '<button class="btn" data-act="download">Download</button>';
 }
 
+// ---------------------------------------------------------------- data saver
+// With "Save data" on, the next song is downloaded near the end of the current one instead of at its start, so skipped
+// songs cost nothing. Safari can't tell cellular from Wi-Fi, so it's a setting; how early to start follows the speed
+// of recent downloads.
+const Net = {
+  saver: false, rate: 0, // rate: bytes/s, 0 until something has been measured
+  async blob(r) {
+    const t0 = performance.now(), b = await r.blob(), s = (performance.now() - t0) / 1000;
+    if (b.size > 256 * 1024 && s > 0) { const v = b.size / s; this.rate = this.rate ? (this.rate + v) / 2 : v; }
+    return b;
+  },
+  // Seconds before the end at which to start downloading t: twice the expected time plus 30 s, at least a minute.
+  lead(t) { return Math.max(60, 30 + (2 * t.s) / (this.rate || 1e6)); },
+};
+
 // ---------------------------------------------------------------- player
 const audio = $('#audio');
 const Player = {
@@ -483,6 +498,7 @@ const Player = {
   },
   async load(startAt = 0, autoplay = true) {
     const t = this.cur; if (!t) return;
+    this._switching = true; // until started(): time and duration may still be the previous track's
     this._startAt = startAt; this._failed = false; this._resumeAt = 0; this._resumeDur = 0;
     if (Seamless.handles(t)) {
       Gapless.stop(); audio.pause(); audio.removeAttribute('src');
@@ -507,6 +523,7 @@ const Player = {
     return this.started(t, autoplay);
   },
   async started(t, autoplay) {
+    this._switching = false;
     this.setMeta(t);
     if (autoplay && !Seamless.active) { try { await audio.play(); } catch (e) { console.warn('play()', e); } }
     this.logHistory(t); this.saveState(); UI.updatePlayer(); UI.markPlaying();
@@ -523,11 +540,17 @@ const Player = {
   },
   jump(i) { this.pos = i; return this.load(0, true); },
   dropPre() { if (this.pre && this.pre.controller) this.pre.controller.abort(); this.pre = null; },
+  // Whether it's time to download the next track (always, unless "Save data" is on).
+  nextDue(t) {
+    if (!Net.saver || Saved.has(t)) return true;
+    const d = this.duration; return d > 0 && d - this.time <= Net.lead(t);
+  },
   // Fetch the next track into memory so the switch is instant (and works with the screen locked).
   async prefetch() {
     const id = this.idAt(this.pos + 1);
     const nt = Lib.tracks.get(id);
     if (!id || (this.pre && this.pre.id === id) || Gapless.handles(nt) || Seamless.handles(nt)) return; // gapless loads it instead
+    if (!this.nextDue(nt)) return; // onTick asks again
     this.dropPre();
     const t = Lib.tracks.get(id); const pre = { id, controller: new AbortController() }; this.pre = pre;
     try {
@@ -535,7 +558,7 @@ const Player = {
       pre.url = await this.link(id);
       if (t.s <= PREFETCH_MAX) {
         const r = await fetch(pre.url, { signal: pre.controller.signal });
-        if (r.ok) { pre.blob = new Blob([await r.blob()], { type: mimeFor(t.n) }); Saved.remember(id, pre.blob); }
+        if (r.ok) { pre.blob = new Blob([await Net.blob(r)], { type: mimeFor(t.n) }); Saved.remember(id, pre.blob); }
       }
     } catch (e) { if (e.name !== 'AbortError') console.warn('prefetch', e); }
   },
@@ -787,7 +810,7 @@ const Seamless = {
         let blob = await Saved.blob(id);
         if (!blob) {
           const r = await fetch(await Player.link(id)); if (!r.ok) throw new Error(`download ${r.status}`);
-          blob = await r.blob(); Saved.remember(id, blob);
+          blob = await Net.blob(r); Saved.remember(id, blob);
         }
         return this.ctx.decodeAudioData(await blob.arrayBuffer());
       })();
@@ -826,7 +849,7 @@ const Seamless = {
   async queueNext() {
     const last = this.items[this.items.length - 1]; if (!last || this.items.length > 1 || this.queueing) return;
     const pos = last.pos + 1, id = Player.idAt(pos); const t = id && Lib.tracks.get(id);
-    if (!t || !this.handles(t)) return;
+    if (!t || !this.handles(t) || !Player.nextDue(t)) return;
     this.queueing = true; const gen = this.gen;
     try {
       const buf = await this.decode(id);
@@ -1097,6 +1120,7 @@ audio.addEventListener('timeupdate', () => { Gapless.onTime(); onTick(); });
 // Progress, periodic save and lock-screen position; called by <audio> timeupdate and by Seamless.
 function onTick() {
   UI.progress();
+  if (Net.saver && !Player._switching && !Gapless.active && !Seamless.active) Player.prefetch();
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); Player.saveState(); }
   const d = Player.duration;
   if ('mediaSession' in navigator && navigator.mediaSession.setPositionState && d) {
@@ -1253,6 +1277,9 @@ async function renderSettings() {
     <p class="note">Audio inside folders with these names is not listed (recording-project stems and the like). One per line. Changes apply on the next full rescan.</p>
     <textarea id="excl">${esc(CFG.exclude.join('\n'))}</textarea>
     <div class="actions" style="padding-left:0"><button class="btn" data-act="save-excl">Save and rescan</button></div>
+    <div class="section" style="padding-left:0">Save data</div>
+    <p class="note">For cellular. Downloads the next song near the end of the current one instead of right away, so songs you skip don't use data. If the signal drops near the end of a song, the next one may start late.</p>
+    <div class="actions" style="padding-left:0"><button class="btn ${Net.saver ? 'primary' : ''}" data-act="toggle-saver">${Net.saver ? 'On' : 'Off'}</button></div>
     <div class="section" style="padding-left:0">Songs on this device</div>
     ${Saved.ok ? `<p class="note">${savedText()} Downloaded songs stay until you remove them. Recently played songs are kept up to the limit below, then the oldest are dropped. iOS can clear both if the device runs low on space.</p>
     <label class="note" for="saved-max">Keep recently played songs, up to</label>
@@ -1295,6 +1322,7 @@ function diagnostics() {
   const sc = Seamless.ctx;
   lines.push(`Lossless gapless (WAV/AIFF/FLAC): ${!Gapless.on ? 'off' : sc ? `Web Audio ${sc.sampleRate} Hz, ${sc.state}` : 'Web Audio, not started yet'}${navigator.audioSession ? `, audio session ${navigator.audioSession.type}` : ''}`);
   if (Seamless.lastError) lines.push(`  last error: ${Seamless.lastError}`);
+  lines.push(`Save data: ${Net.saver ? 'on' : 'off'}${Net.rate ? `, last downloads ${(Net.rate / 1e6).toFixed(1)} MB/s` : ''}`);
   lines.push(`Songs on this device: ${Saved.ok ? `${savedText()} Limit ${fmtSize(Saved.max)}` : 'not available'}`);
   if (Saved.lastError) lines.push(`  last error: ${Saved.lastError}`);
   lines.push('', playbackSupport());
@@ -1451,6 +1479,7 @@ document.addEventListener('click', async (e) => {
     case 'sync': await Lib.sync(); await Lists.pull(); return render();
     case 'rescan': if (confirm('Rescan all of Dropbox? This takes a few minutes.')) { await DB.del('cursor'); Lib.sync({ full: true }).then(render); render(); } return;
     case 'signout': if (confirm('Sign out of Dropbox on this device?')) { await Auth.signOut(); render(); } return;
+    case 'toggle-saver': Net.saver = !Net.saver; await DB.set('saveData', Net.saver); if (!Net.saver && Player.pre == null && !Player.paused && !Gapless.active && !Seamless.active) Player.prefetch(); return render();
     case 'toggle-gapless': { // switching on also checks the join
       Gapless.on = !Gapless.on; const prep = Gapless.on ? prepareJoinCheck() : null;
       await DB.set('gapless', Gapless.on); render(); return prep && runJoinCheck(prep);
@@ -1506,6 +1535,7 @@ document.addEventListener('keyup', (e) => { if (e.key === ' ' && Player.cur && e
 // ---------------------------------------------------------------- boot
 (async function boot() {
   const ex = await DB.get('exclude'); if (ex) CFG.exclude = ex;
+  Net.saver = !!(await DB.get('saveData'));
   Gapless.on = !!(await DB.get('gapless'));
   Gapless.check = (await DB.get('gaplessCheck')) || null; Gapless.applyCheck();
   await Auth.init();

@@ -32,6 +32,7 @@ icon-*.png
 | `Lib` | Recursive `list_folder` scan plus cursor-based incremental sync; builds the folder tree |
 | `Lists` | Playlists of Dropbox file ids, synced to `/Music/.baitbox/playlists.json`; per-playlist three-way merge against the last synced copy (`base`), tombstones for deletes |
 | `Saved` | Songs stored on the device (Cache API `baitbox-audio`, index in `kv`): offline downloads and a size-capped recently played cache |
+| `Net` | "Save data" setting: measured download speed and how early to fetch the next track (`Player.nextDue`) |
 | `Player` | Queue/order/shuffle, prefetches the next track as a blob, Media Session lock-screen controls, resume state |
 | `Mp3` | MP3 frame/ID3/Xing/LAME parsing: audio start, duration, encoder delay/padding, seek table |
 | `Seamless` | Sample-exact gapless for WAV/AIFF/FLAC through Web Audio: decode whole tracks, schedule each at the previous one's end |
